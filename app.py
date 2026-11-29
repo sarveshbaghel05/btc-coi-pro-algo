@@ -45,16 +45,16 @@ def get_deribit_full_data():
         if len(parts) == 4:
             rows.append({
                 "instrument": item["instrument_name"],
-                "expiry": parts[1],
-                "strike": float(parts[2]),
-                "type": parts[3],
+                "expiry": parts,
+                "strike": float(parts),
+                "type": parts,
                 "oi": float(item.get("open_interest", 0)),
                 "mark_usd": round(float(item.get("mark_price", 0)) * btc_price, 2),
                 "iv": round(float(item.get("mark_iv", 0)), 1)
             })
     df = pd.DataFrame(rows)
     expiries = sorted(df["expiry"].unique(), key=lambda x: datetime.strptime(x, "%d%b%y"))
-    target_exp = expiries[1] if ((now.hour == 13 and now.minute >= 30) or now.hour > 13) and len(expiries) > 1 else expiries[0]
+    target_exp = expiries if ((now.hour == 13 and now.minute >= 30) or now.hour > 13) and len(expiries) > 1 else expiries
     df_exp = df[df["expiry"] == target_exp].copy()
 
     if not st.session_state.baseline_oi:
@@ -94,9 +94,9 @@ def get_delta_tickers():
             if len(parts) == 4:
                 opt_rows.append({
                     "symbol": sym,
-                    "type": parts[0],
-                    "strike": float(parts[2]),
-                    "expiry": parts[3],
+                    "type": parts,
+                    "strike": float(parts),
+                    "expiry": parts,
                     "mark_price": round(float(t.get("mark_price", 0)), 2),
                     "oi": float(t.get("oi", 0)),
                     "volume": float(t.get("volume", 0))
@@ -112,8 +112,8 @@ def place_paper_trade(window_name, side, btc_price, delta_df):
 
     matches = delta_df[(delta_df["type"] == opt_type) & (delta_df["strike"] == strike)].sort_values("expiry")
     if not matches.empty:
-        sym = matches.iloc[0]["symbol"]
-        entry_price = float(matches.iloc[0]["mark_price"])
+        sym = matches.iloc["symbol"]
+        entry_price = float(matches.iloc["mark_price"])
     else:
         sym = f"{opt_type}-BTC-{strike}-DAILY"
         entry_price = 150.0
@@ -169,7 +169,7 @@ try:
     for idx, row in trades_df[trades_df["Status"] == "OPEN"].iterrows():
         sym = row["Symbol"]
         match_t = delta_df[delta_df["symbol"] == sym]
-        curr_opt_price = float(match_t.iloc[0]["mark_price"]) if not match_t.empty else row["Entry_Price"]
+        curr_opt_price = float(match_t.iloc["mark_price"]) if not match_t.empty else row["Entry_Price"]
 
         exit_reason = None
         if curr_opt_price >= row["SL_Price"]:
@@ -223,9 +223,8 @@ try:
 
         st.subheader("⚡ 1-Click Manual Trade (Spot ± 1000 Sell)")
         b1, b2, b3 = st.columns(3)
-        with b1:
-            if st.button("🟢 Manual Sell PUT (Bullish)", use_container_width=True):
-                sym, pr = place_paper_trade("MANUAL_TRADE", "BULLISH", btc_price, delta_df)
-                st.success(f"Order Placed: {sym} @ ${pr}")
-        with b2:
-            if st.button("🔴 Manual Sell CALL (Bearish)", use_container_width=True):
+        if b1.button("🟢 Manual Sell PUT (Bullish)", use_container_width=True):
+            sym, pr = place_paper_trade("MANUAL_TRADE", "BULLISH", btc_price, delta_df)
+            st.success(f"Order Placed: {sym} @ ${pr}")
+        if b2.button("🔴 Manual Sell CALL (Bearish)", use_container_width=True):
+            sym, pr = place_paper_trade("MANUAL_TRADE", "BEARISH", btc_price, delta_df)
