@@ -16,6 +16,11 @@ COI_FILE = "btc_coi_log.csv"
 DERIBIT_BASE = "https://www.deribit.com" + "/api/v2/public/"
 DELTA_BASE = "https://api.india.delta.exchange" + "/v2/"
 
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36",
+    "Accept": "application/json",
+}
+
 GITHUB_REPO = os.environ.get("GITHUB_REPO", "").strip()
 GITHUB_BRANCH = os.environ.get("GITHUB_BRANCH", "main").strip()
 
@@ -34,7 +39,7 @@ def get_130pm_cycle_key(now_dt):
 
 def safe_get_json(url, params=None, timeout=12):
     try:
-        r = requests.get(url, params=params, timeout=timeout)
+        r = requests.get(url, params=params, headers=HEADERS, timeout=timeout)
         r.raise_for_status()
         return r.json()
     except Exception:
@@ -192,7 +197,7 @@ def find_atm_strike(strikes_series, spot_price):
 def build_center_strike_chain(calls_df, puts_df, spot_price, center_col="Strike"):
     merged = pd.merge(calls_df, puts_df, on="strike", how="outer").sort_values("strike").reset_index(drop=True)
     atm_val = find_atm_strike(merged["strike"], spot_price)
-    merged["ATM"] = merged["strike"].apply(lambda x: "ATM" if x == atm_val and atm_val > 0 else "")
+    merged["ATM"] = merged["strike"].apply(lambda x: ">>> ATM <<<" if x == atm_val and atm_val > 0 else "")
     merged = merged.rename(columns={"strike": center_col})
     call_cols = [c for c in calls_df.columns if c != "strike"]
     put_cols = [p for p in puts_df.columns if p != "strike"]
@@ -258,7 +263,7 @@ def load_saved_coi_history():
                     name = str(item.get("name") or "")
                     if name.startswith("daily_oi_") and name.endswith(".csv"):
                         raw_url = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{GITHUB_BRANCH}/data/{name}"
-                        r = requests.get(raw_url, timeout=10)
+                        r = requests.get(raw_url, headers=HEADERS, timeout=10)
                         if r.status_code == 200:
                             d_df = pd.read_csv(StringIO(r.text))
                             if "strike" in d_df.columns and "coi" in d_df.columns and "type" in d_df.columns:
@@ -434,7 +439,7 @@ with tab1:
     )
 
     m1, m2 = st.columns(2)
-    m1.metric("BTC Spot Price", f"${btc_price:,.2f}" if btc_price > 0 else "Loading...")
+    m1.metric("BTC Spot Price", f"${btc_price:,.2f}" if btc_price > 0 else "No API Data Connected")
     m2.metric("30% COI Trend", trend)
 
     m3, m4 = st.columns(2)
@@ -481,7 +486,7 @@ with tab2:
             d_chain = d_chain[(d_chain["Strike"] >= btc_price - 3000) & (d_chain["Strike"] <= btc_price + 3000)]
         st.dataframe(d_chain, use_container_width=True, hide_index=True)
     else:
-        st.warning("Deribit option chain abhi load ho rahi hai; Refresh Live Data Now dabayein.")
+        st.warning("Deribit option chain abhi connect/load nahi ho pa rahi hai.")
 
     st.markdown("---")
     st.subheader("Delta Exchange India Option Chain — CALL (Left) | ATM STRIKE (Center) | PUT (Right)")
@@ -499,7 +504,7 @@ with tab2:
         del_chain = del_chain[(del_chain["Strike"] >= btc_price - 3000) & (del_chain["Strike"] <= btc_price + 3000)]
         st.dataframe(del_chain, use_container_width=True, hide_index=True)
     else:
-        st.warning("Delta Exchange option chain abhi load ho rahi hai.")
+        st.warning("Delta Exchange option chain abhi connect/load nahi ho pa rahi hai.")
 
 with tab3:
     st.subheader("Historical Backtest (Delta Exchange Candles + Change in OI Data)")
