@@ -6,8 +6,9 @@ from datetime import datetime, timedelta, timezone
 import pandas as pd
 import requests
 import streamlit as st
+import plotly.graph_objects as go
 
-st.set_page_config(page_title="BTC 16 EMA Trading Terminal", layout="wide")
+st.set_page_config(page_title="BTC 16 EMA Candlestick Terminal", layout="wide")
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -278,6 +279,60 @@ def analyze_16ema_setup(candles_df):
     return ema_now, msg, touch_high, touch_low, touched
 
 
+def build_candlestick_ema_figure(candles_df, touch_high=None, touch_low=None, title="BTC 5m Candlestick + 16 EMA"):
+    sub = candles_df.tail(70).copy().reset_index(drop=True)
+    x_labels = [
+        datetime.fromtimestamp(int(t), tz=IST).strftime("%d %b %H:%M")
+        for t in pd.to_numeric(sub["time"], errors="coerce").fillna(0)
+    ]
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Candlestick(
+            x=x_labels,
+            open=sub["open"],
+            high=sub["high"],
+            low=sub["low"],
+            close=sub["close"],
+            name="5m Candle",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=x_labels,
+            y=sub["ema16"],
+            mode="lines",
+            name="16 EMA",
+            line=dict(color="#f59e0b", width=2),
+        )
+    )
+
+    if touch_high is not None:
+        fig.add_hline(
+            y=touch_high,
+            line_dash="dot",
+            line_color="#16a34a",
+            annotation_text=f"Touch High: {touch_high:,.1f}",
+        )
+    if touch_low is not None:
+        fig.add_hline(
+            y=touch_low,
+            line_dash="dot",
+            line_color="#dc2626",
+            annotation_text=f"Touch Low: {touch_low:,.1f}",
+        )
+
+    fig.update_layout(
+        title=title,
+        xaxis_title="Time (IST)",
+        yaxis_title="Price ($)",
+        xaxis_rangeslider_visible=False,
+        height=430,
+        margin=dict(l=10, r=10, t=40, b=10),
+    )
+    return fig
+
+
 def get_delta_tickers():
     res = safe_get_json(DELTA_BASE + "tickers")
     tickers = res.get("result") or []
@@ -540,7 +595,7 @@ def run_backtest(bt_candles, coi_df, use_saved_coi, manual_trend, sl_pts, decay_
     return pd.DataFrame(trades)
 
 
-st.title("BTC 16 EMA Trading Terminal + ATM Chain + Backtest")
+st.title("BTC 16 EMA Candlestick Terminal + ATM Chain + Backtest")
 
 top_c1, top_c2, top_c3 = st.columns([1, 1, 1])
 with top_c1:
@@ -584,7 +639,7 @@ open_trades_cnt = (
 
 tab1, tab2, tab3 = st.tabs(
     [
-        "Trading Terminal (16 EMA + 1-Click)",
+        "Trading Terminal (Candles + 16 EMA)",
         "Option Chain (CALL | ATM STRIKE | PUT)",
         "Backtest (Delta + COI Data)",
     ]
@@ -627,20 +682,15 @@ with tab1:
                 st.info("Koi OPEN trade nahi hai.")
             st.rerun()
 
-    st.subheader("5m Price & 16 EMA Chart")
-    if not candles.empty and {"time", "close", "ema16"}.issubset(candles.columns):
-        chart_df = candles.tail(60).copy()
-        chart_df["IST_Time"] = chart_df["time"].apply(
-            lambda t: datetime.fromtimestamp(int(t), tz=IST).strftime("%H:%M")
+    st.subheader("5m Candlestick + 16 EMA Chart")
+    if not candles.empty and {"time", "open", "high", "low", "close", "ema16"}.issubset(candles.columns):
+        candle_fig = build_candlestick_ema_figure(
+            candles,
+            touch_high=touch_high_val,
+            touch_low=touch_low_val,
+            title="BTCUSD 5m Candlestick Chart + 16 EMA",
         )
-        plot_cols = ["close", "ema16"]
-        if touch_high_val is not None:
-            chart_df["Touch_High"] = touch_high_val
-            plot_cols.append("Touch_High")
-        if touch_low_val is not None:
-            chart_df["Touch_Low"] = touch_low_val
-            plot_cols.append("Touch_Low")
-        st.line_chart(chart_df.set_index("IST_Time")[plot_cols])
+        st.plotly_chart(candle_fig, use_container_width=True)
     else:
         st.warning("5m candle chart abhi load nahi hua hai.")
 
