@@ -7,7 +7,7 @@ import pandas as pd
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="BTC COI Algo, ATM Chain & Backtest", layout="wide")
+st.set_page_config(page_title="BTC 16 EMA Trading Terminal", layout="wide")
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -255,16 +255,27 @@ def fetch_delta_candles_range(start_ts, end_ts, resolution="5m", symbol="BTCUSD"
     return candles
 
 
-def get_ema_touch_status(candles_df):
+def analyze_16ema_setup(candles_df):
     if candles_df.empty or len(candles_df) < 2:
-        return 0.0, "Waiting for 5m candles"
+        return 0.0, "Waiting for 5m candles", None, None, None
+
     last_closed = candles_df.iloc[-2]
     current_live = candles_df.iloc[-1]
     ema_now = round(float(current_live["ema16"]), 2)
+
     touched = bool(float(last_closed["low"]) <= float(last_closed["ema16"]) <= float(last_closed["high"]))
+    touch_high = float(last_closed["high"]) if touched else None
+    touch_low = float(last_closed["low"]) if touched else None
+
     if touched:
-        return ema_now, f"Last 5m candle touched 16 EMA (High: {last_closed['high']}, Low: {last_closed['low']}) -> Watch 1-5 candles breakout"
-    return ema_now, "No fresh 16 EMA touch on last closed 5m candle"
+        msg = (
+            f"16 EMA Touch Candle Confirmed | Touch High: ${touch_high:,.2f} (Bullish Breakout > High within 1-5 candles) "
+            f"| Touch Low: ${touch_low:,.2f} (Bearish Breakout < Low within 1-5 candles)"
+        )
+    else:
+        msg = "No 16 EMA touch on last closed 5m candle | Waiting for touch + breakout within 1-5 candles"
+
+    return ema_now, msg, touch_high, touch_low, touched
 
 
 def get_delta_tickers():
@@ -354,6 +365,35 @@ def place_manual_trade(side, btc_price, delta_df, now_dt):
     trades_df = pd.concat([trades_df, new_row], ignore_index=True)
     trades_df.to_csv(TRADES_FILE, index=False)
     return sym, entry_price
+
+
+def exit_all_open_trades_now(delta_df, now_dt):
+    trades_df = safe_read_csv(TRADES_FILE, TRADE_COLS)
+    if trades_df.empty or "Status" not in trades_df.columns:
+        return 0
+    closed_count = 0
+    for idx, row in trades_df[trades_df["Status"] == "OPEN"].iterrows():
+        sym = str(row["Symbol"])
+        entry_p = float(pd.to_numeric(row["Entry_Price"], errors="coerce") or 150.0)
+        curr_p = entry_p
+        if not delta_df.empty:
+            match_t = delta_df[delta_df["symbol"] == sym]
+            if not match_t.empty:
+                mp = float(match_t.iloc[0]["mark_price"])
+                if mp > 0:
+                    curr_p = mp
+        pnl_pts = round(entry_p - curr_p, 2)
+        trades_df.loc[idx, ["Exit_Time", "Exit_Price", "Exit_Reason", "PnL_Points", "Status"]] = [
+            now_dt.strftime("%H:%M:%S"),
+            curr_p,
+            "1-CLICK MANUAL EXIT",
+            pnl_pts,
+            "CLOSED",
+        ]
+        closed_count += 1
+    if closed_count > 0:
+        trades_df.to_csv(TRADES_FILE, index=False)
+    return closed_count
 
 
 def load_saved_coi_history():
@@ -500,14 +540,14 @@ def run_backtest(bt_candles, coi_df, use_saved_coi, manual_trend, sl_pts, decay_
     return pd.DataFrame(trades)
 
 
-st.title("BTC COI Algo + ATM Option Chain + Backtest")
+st.title("BTC 16 EMA Trading Terminal + ATM Chain + Backtest")
 
 top_c1, top_c2, top_c3 = st.columns([1, 1, 1])
 with top_c1:
     if st.button("Refresh Live Data Now", use_container_width=True):
         st.rerun()
 with top_c2:
-    force_base_reset = st.button("Reset COI Baseline Now", use_container_width=True)
+    force_base_reset = st.button("Reset COI Baseline (1:30 PM Cycle)", use_container_width=True)
 with top_c3:
     auto_refresh = st.checkbox("Auto-refresh every 30s", value=False)
 
@@ -518,10 +558,10 @@ btc_price, trend, call_coi, put_coi, deribit_exp, deribit_df, base_saved_at, bas
 )
 
 now_ts = int(time.time())
-candles = fetch_delta_candles_range(now_ts - (60 * 5 * 80), now_ts, resolution="5m", symbol="BTCUSD")
+candles = fetch_delta_candles_range(now_ts - (60 * 5 * 100), now_ts, resolution="5m", symbol="BTCUSD")
 delta_df = get_delta_tickers()
 
-ema16_val, ema_status_msg = get_ema_touch_status(candles)
+ema16_val, ema_status_msg, touch_high_val, touch_low_val, touched_flag = analyze_16ema_setup(candles)
 
 if btc_price > 0:
     pd.DataFrame(
@@ -538,11 +578,13 @@ if btc_price > 0:
     ).to_csv(COI_FILE, mode="a", header=not os.path.exists(COI_FILE), index=False)
 
 trades_df = safe_read_csv(TRADES_FILE, TRADE_COLS)
-open_trades_cnt = len(trades_df[trades_df["Status"] == "OPEN"]) if not trades_df.empty and "Status" in trades_df.columns else 0
+open_trades_cnt = (
+    len(trades_df[trades_df["Status"] == "OPEN"]) if not trades_df.empty and "Status" in trades_df.columns else 0
+)
 
 tab1, tab2, tab3 = st.tabs(
     [
-        "Algo & COI Indicator",
+        "Trading Terminal (16 EMA + 1-Click)",
         "Option Chain (CALL | ATM STRIKE | PUT)",
         "Backtest (Delta + COI Data)",
     ]
@@ -550,42 +592,69 @@ tab1, tab2, tab3 = st.tabs(
 
 with tab1:
     st.caption(
-        f"IST: {now_dt.strftime('%H:%M:%S')} | 24h COI Cycle (1:30 PM Reset): {cycle_key} | Baseline Locked: {base_saved_at} ({base_source}) | Deribit Exp: {deribit_exp} | 5m 16 EMA: ${ema16_val:,.2f}"
+        f"IST: {now_dt.strftime('%H:%M:%S')} | 24h COI Cycle (1:30 PM Reset): {cycle_key} | Baseline: {base_saved_at} ({base_source}) | Deribit Exp: {deribit_exp}"
     )
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("BTC Spot Price", f"${btc_price:,.2f}" if btc_price > 0 else "No API Data")
+    m2.metric("5m 16 EMA", f"${ema16_val:,.2f}" if ema16_val > 0 else "0.00")
+    m3.metric("30% COI Trend", trend)
+    m4.metric("Open Trades", str(open_trades_cnt))
 
     st.info(
-        f"**Execution Mode:** PAPER LOGGING (Auto-entry & SL/Target/1:00 AM Exit run in `worker_btc.py` for 24/7 pocket/screen-off operation) | **Open Trades:** {open_trades_cnt}\n\n"
-        f"**Active Strategy Rules:** Deribit ATM +-1000 COI (30% dominance, 24h from 1:30 PM IST) + Delta 5m 16 EMA touch & breakout within 1-5 candles (Spot +-1000 Sell, +100 pts SL, 70% Decay Target, 1:00 AM IST Exit).\n\n"
-        f"**5m 16 EMA Status:** {ema_status_msg}"
+        f"**Rules:** Deribit ATM +-1000 COI (30% rule, 24h from 1:30 PM IST) + Delta 5m 16 EMA touch & breakout within 1-5 candles "
+        f"(Spot +-1000 Sell, +100 pts SL, 70% Decay Target, 1:00 AM IST Exit). | **Status:** {ema_status_msg}"
     )
 
-    m1, m2 = st.columns(2)
-    m1.metric("BTC Spot Price", f"${btc_price:,.2f}" if btc_price > 0 else "No API Data Connected")
-    m2.metric("30% COI Trend", trend)
+    st.subheader("1-Click Manual Trade & 1-Click Exit")
+    act1, act2, act3 = st.columns(3)
+    with act1:
+        if st.button("1-Click SELL PUT (Bullish)", use_container_width=True):
+            sym, pr = place_manual_trade("BULLISH", btc_price, delta_df, now_dt)
+            st.success(f"Entered SELL PUT: {sym} @ ${pr}")
+            st.rerun()
+    with act2:
+        if st.button("1-Click SELL CALL (Bearish)", use_container_width=True):
+            sym, pr = place_manual_trade("BEARISH", btc_price, delta_df, now_dt)
+            st.success(f"Entered SELL CALL: {sym} @ ${pr}")
+            st.rerun()
+    with act3:
+        if st.button("1-Click EXIT ALL OPEN TRADES", use_container_width=True):
+            ex_cnt = exit_all_open_trades_now(delta_df, now_dt)
+            if ex_cnt > 0:
+                st.warning(f"Closed {ex_cnt} open trade(s) via 1-Click Exit.")
+            else:
+                st.info("Koi OPEN trade nahi hai.")
+            st.rerun()
 
-    m3, m4 = st.columns(2)
-    m3.metric("Call COI (ATM +-1000)", f"{call_coi:,.2f} BTC")
-    m4.metric("Put COI (ATM +-1000)", f"{put_coi:,.2f} BTC")
-
-    st.subheader("1-Click Manual Trade (Spot +- 1000 Sell)")
-    b1, b2 = st.columns(2)
-    if b1.button("Manual Sell PUT (Bullish)", use_container_width=True):
-        sym, pr = place_manual_trade("BULLISH", btc_price, delta_df, now_dt)
-        st.success(f"Placed: {sym} @ ${pr}")
-    if b2.button("Manual Sell CALL (Bearish)", use_container_width=True):
-        sym, pr = place_manual_trade("BEARISH", btc_price, delta_df, now_dt)
-        st.success(f"Placed: {sym} @ ${pr}")
+    st.subheader("5m Price & 16 EMA Chart")
+    if not candles.empty and {"time", "close", "ema16"}.issubset(candles.columns):
+        chart_df = candles.tail(60).copy()
+        chart_df["IST_Time"] = chart_df["time"].apply(
+            lambda t: datetime.fromtimestamp(int(t), tz=IST).strftime("%H:%M")
+        )
+        plot_cols = ["close", "ema16"]
+        if touch_high_val is not None:
+            chart_df["Touch_High"] = touch_high_val
+            plot_cols.append("Touch_High")
+        if touch_low_val is not None:
+            chart_df["Touch_Low"] = touch_low_val
+            plot_cols.append("Touch_Low")
+        st.line_chart(chart_df.set_index("IST_Time")[plot_cols])
+    else:
+        st.warning("5m candle chart abhi load nahi hua hai.")
 
     coi_hist = safe_read_csv(COI_FILE, COI_COLS)
     if not coi_hist.empty and {"Time", "Call_COI", "Put_COI"}.issubset(coi_hist.columns):
         coi_hist["Call_COI"] = pd.to_numeric(coi_hist["Call_COI"], errors="coerce")
         coi_hist["Put_COI"] = pd.to_numeric(coi_hist["Put_COI"], errors="coerce")
-        coi_plot = coi_hist.dropna(subset=["Call_COI", "Put_COI"]).tail(200)
+        coi_plot = coi_hist.dropna(subset=["Call_COI", "Put_COI"]).tail(150)
         if not coi_plot.empty:
             st.subheader("24h Change in Open Interest (From 1:30 PM IST)")
             st.line_chart(coi_plot.set_index("Time")[["Call_COI", "Put_COI"]])
 
     st.subheader("Trades & PnL Log")
+    trades_df = safe_read_csv(TRADES_FILE, TRADE_COLS)
     if not trades_df.empty and "PnL_Points" in trades_df.columns:
         trades_df["PnL_Points"] = pd.to_numeric(trades_df["PnL_Points"], errors="coerce").fillna(0.0)
         total_pnl = float(trades_df["PnL_Points"].sum())
@@ -648,7 +717,11 @@ with tab3:
 
     coi_frames = load_saved_coi_history()
     coi_combined = pd.concat(coi_frames, ignore_index=True) if coi_frames else pd.DataFrame()
-    if not coi_combined.empty and "Trend" not in coi_combined.columns and {"type", "coi"}.issubset(coi_combined.columns):
+    if (
+        not coi_combined.empty
+        and "Trend" not in coi_combined.columns
+        and {"type", "coi"}.issubset(coi_combined.columns)
+    ):
         c_sum = coi_combined[coi_combined["type"] == "C"]["coi"].sum()
         p_sum = coi_combined[coi_combined["type"] == "P"]["coi"].sum()
         derived_trend = "BULLISH" if p_sum > c_sum else ("BEARISH" if c_sum > p_sum else "NEUTRAL")
