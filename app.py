@@ -46,27 +46,43 @@ def safe_get_json(url, params=None, timeout=12):
         return {}
 
 
+def safe_read_csv(path, columns=None):
+    if not os.path.exists(path):
+        return pd.DataFrame(columns=columns or [])
+    try:
+        df = pd.read_csv(path, on_bad_lines="skip")
+        if columns:
+            for c in columns:
+                if c not in df.columns:
+                    df[c] = ""
+        return df
+    except Exception:
+        return pd.DataFrame(columns=columns or [])
+
+
+TRADE_COLS = [
+    "Date",
+    "Side",
+    "Symbol",
+    "Entry_Time",
+    "Entry_Price",
+    "SL_Price",
+    "Target_Price",
+    "Exit_Time",
+    "Exit_Price",
+    "Exit_Reason",
+    "PnL_Points",
+    "Status",
+]
+
+COI_COLS = ["Time", "Cycle", "BTC_Price", "Call_COI", "Put_COI", "Trend"]
+
 if "baseline_oi" not in st.session_state:
     st.session_state.baseline_oi = {}
     st.session_state.cycle_key = None
 
 if not os.path.exists(TRADES_FILE):
-    pd.DataFrame(
-        columns=[
-            "Date",
-            "Side",
-            "Symbol",
-            "Entry_Time",
-            "Entry_Price",
-            "SL_Price",
-            "Target_Price",
-            "Exit_Time",
-            "Exit_Price",
-            "Exit_Reason",
-            "PnL_Points",
-            "Status",
-        ]
-    ).to_csv(TRADES_FILE, index=False)
+    pd.DataFrame(columns=TRADE_COLS).to_csv(TRADES_FILE, index=False)
 
 
 def get_deribit_data(now_dt, cycle_key):
@@ -223,7 +239,7 @@ def place_manual_trade(side, btc_price, delta_df, now_dt):
     sl_price = round(entry_price + 100.0, 2)
     target_price = round(entry_price * 0.30, 2)
 
-    trades_df = pd.read_csv(TRADES_FILE)
+    trades_df = safe_read_csv(TRADES_FILE, TRADE_COLS)
     new_row = pd.DataFrame(
         [
             {
@@ -250,10 +266,9 @@ def place_manual_trade(side, btc_price, delta_df, now_dt):
 def load_saved_coi_history():
     frames = []
     if os.path.exists(COI_FILE):
-        try:
-            frames.append(pd.read_csv(COI_FILE))
-        except Exception:
-            pass
+        df_local = safe_read_csv(COI_FILE)
+        if not df_local.empty:
+            frames.append(df_local)
     if GITHUB_REPO:
         try:
             url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/data"
@@ -265,7 +280,7 @@ def load_saved_coi_history():
                         raw_url = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{GITHUB_BRANCH}/data/{name}"
                         r = requests.get(raw_url, headers=HEADERS, timeout=10)
                         if r.status_code == 200:
-                            d_df = pd.read_csv(StringIO(r.text))
+                            d_df = pd.read_csv(StringIO(r.text), on_bad_lines="skip")
                             if "strike" in d_df.columns and "coi" in d_df.columns and "type" in d_df.columns:
                                 frames.append(d_df)
         except Exception:
@@ -394,11 +409,18 @@ def run_backtest(bt_candles, coi_df, use_saved_coi, manual_trend, sl_pts, decay_
 
 st.title("BTC COI Algo + ATM Option Chain + Backtest")
 
-top_c1, top_c2 = st.columns([1, 2])
+top_c1, top_c2, top_c3 = st.columns([1, 1, 1])
 with top_c1:
     if st.button("Refresh Live Data Now", use_container_width=True):
         st.rerun()
 with top_c2:
+    if st.button("Reset CSV Logs", use_container_width=True):
+        for f_path in [COI_FILE, TRADES_FILE]:
+            if os.path.exists(f_path):
+                os.remove(f_path)
+        pd.DataFrame(columns=TRADE_COLS).to_csv(TRADES_FILE, index=False)
+        st.success("CSV logs reset ho gaye.")
+with top_c3:
     auto_refresh = st.checkbox("Auto-refresh every 30s", value=False)
 
 now_dt = get_ist_now()
@@ -458,15 +480,22 @@ with tab1:
         st.session_state.baseline_oi = {}
         st.info("Baseline OI Reset!")
 
-    if os.path.exists(COI_FILE):
-        coi_hist = pd.read_csv(COI_FILE)
-        if not coi_hist.empty and {"Call_COI", "Put_COI"}.issubset(coi_hist.columns):
+    coi_hist = safe_read_csv(COI_FILE, COI_COLS)
+    if not coi_hist.empty and {"Time", "Call_COI", "Put_COI"}.issubset(coi_hist.columns):
+        coi_hist["Call_COI"] = pd.to_numeric(coi_hist["Call_COI"], errors="coerce")
+        coi_hist["Put_COI"] = pd.to_numeric(coi_hist["Put_COI"], errors="coerce")
+        coi_plot = coi_hist.dropna(subset=["Call_COI", "Put_COI"]).tail(200)
+        if not coi_plot.empty:
             st.subheader("24h Change in Open Interest (From 1:30 PM IST)")
-            st.line_chart(coi_hist.tail(200).set_index("Time")[["Call_COI", "Put_COI"]])
+            st.line_chart(coi_plot.set_index("Time")[["Call_COI", "Put_COI"]])
 
     st.subheader("Trades & PnL Log")
-    trades_df = pd.read_csv(TRADES_FILE)
-    total_pnl = float(trades_df["PnL_Points"].sum()) if not trades_df.empty else 0.0
+    trades_df = safe_read_csv(TRADES_FILE, TRADE_COLS)
+    if not trades_df.empty and "PnL_Points" in trades_df.columns:
+        trades_df["PnL_Points"] = pd.to_numeric(trades_df["PnL_Points"], errors="coerce").fillna(0.0)
+        total_pnl = float(trades_df["PnL_Points"].sum())
+    else:
+        total_pnl = 0.0
     st.metric("Total Net PnL (Points)", f"{total_pnl:,.2f} pts")
     st.dataframe(trades_df.iloc[::-1], use_container_width=True)
 
