@@ -97,20 +97,6 @@ def safe_get_json(url, params=None, timeout=12):
         return {}
 
 
-def safe_read_csv(path, columns=None):
-    if not os.path.exists(path):
-        return pd.DataFrame(columns=columns or [])
-    try:
-        df = pd.read_csv(path, on_bad_lines="skip")
-        if columns:
-            for c in columns:
-                if c not in df.columns:
-                    df[c] = ""
-        return df
-    except Exception:
-        return pd.DataFrame(columns=columns or [])
-
-
 TRADE_COLS = [
     "Date",
     "Side",
@@ -126,7 +112,33 @@ TRADE_COLS = [
     "Status",
 ]
 
+TRADE_STR_COLS = ["Date", "Side", "Symbol", "Entry_Time", "Exit_Time", "Exit_Reason", "Status"]
+TRADE_NUM_COLS = ["Entry_Price", "SL_Price", "Target_Price", "Exit_Price", "PnL_Points"]
+
 COI_COLS = ["Time", "Cycle", "BTC_Price", "Call_COI", "Put_COI", "Trend"]
+
+
+def safe_read_csv(path, columns=None):
+    if not os.path.exists(path):
+        return pd.DataFrame(columns=columns or [])
+    try:
+        df = pd.read_csv(path, on_bad_lines="skip")
+        if columns:
+            for c in columns:
+                if c not in df.columns:
+                    df[c] = ""
+            df = df[columns]
+        if path == TRADES_FILE and not df.empty:
+            for sc in TRADE_STR_COLS:
+                if sc in df.columns:
+                    df[sc] = df[sc].fillna("").astype(str).replace("nan", "")
+            for nc in TRADE_NUM_COLS:
+                if nc in df.columns:
+                    df[nc] = pd.to_numeric(df[nc], errors="coerce").fillna(0.0).astype(float)
+        return df
+    except Exception:
+        return pd.DataFrame(columns=columns or [])
+
 
 if not os.path.exists(TRADES_FILE):
     pd.DataFrame(columns=TRADE_COLS).to_csv(TRADES_FILE, index=False)
@@ -402,15 +414,15 @@ def place_manual_trade(side, btc_price, delta_df, now_dt):
     new_row = pd.DataFrame(
         [
             {
-                "Date": today_str,
-                "Side": f"MANUAL: {side} ({'PE Sell' if side == 'BULLISH' else 'CE Sell'})",
-                "Symbol": sym,
-                "Entry_Time": now_dt.strftime("%H:%M:%S"),
-                "Entry_Price": entry_price,
-                "SL_Price": sl_price,
-                "Target_Price": target_price,
+                "Date": str(today_str),
+                "Side": str(f"MANUAL: {side} ({'PE Sell' if side == 'BULLISH' else 'CE Sell'})"),
+                "Symbol": str(sym),
+                "Entry_Time": str(now_dt.strftime("%H:%M:%S")),
+                "Entry_Price": float(entry_price),
+                "SL_Price": float(sl_price),
+                "Target_Price": float(target_price),
                 "Exit_Time": "",
-                "Exit_Price": "",
+                "Exit_Price": 0.0,
                 "Exit_Reason": "",
                 "PnL_Points": 0.0,
                 "Status": "OPEN",
@@ -427,9 +439,13 @@ def exit_all_open_trades_now(delta_df, now_dt):
     if trades_df.empty or "Status" not in trades_df.columns:
         return 0
     closed_count = 0
-    for idx, row in trades_df[trades_df["Status"] == "OPEN"].iterrows():
-        sym = str(row["Symbol"])
-        entry_p = float(pd.to_numeric(row["Entry_Price"], errors="coerce") or 150.0)
+    exit_t_str = str(now_dt.strftime("%H:%M:%S"))
+    reason_str = "1-CLICK MANUAL EXIT"
+    closed_str = "CLOSED"
+
+    for idx in trades_df.index[trades_df["Status"] == "OPEN"].tolist():
+        sym = str(trades_df.at[idx, "Symbol"])
+        entry_p = float(trades_df.at[idx, "Entry_Price"] or 150.0)
         curr_p = entry_p
         if not delta_df.empty:
             match_t = delta_df[delta_df["symbol"] == sym]
@@ -437,15 +453,14 @@ def exit_all_open_trades_now(delta_df, now_dt):
                 mp = float(match_t.iloc[0]["mark_price"])
                 if mp > 0:
                     curr_p = mp
-        pnl_pts = round(entry_p - curr_p, 2)
-        trades_df.loc[idx, ["Exit_Time", "Exit_Price", "Exit_Reason", "PnL_Points", "Status"]] = [
-            now_dt.strftime("%H:%M:%S"),
-            curr_p,
-            "1-CLICK MANUAL EXIT",
-            pnl_pts,
-            "CLOSED",
-        ]
+        pnl_pts = float(round(entry_p - curr_p, 2))
+        trades_df.at[idx, "Exit_Time"] = exit_t_str
+        trades_df.at[idx, "Exit_Price"] = float(curr_p)
+        trades_df.at[idx, "Exit_Reason"] = reason_str
+        trades_df.at[idx, "PnL_Points"] = pnl_pts
+        trades_df.at[idx, "Status"] = closed_str
         closed_count += 1
+
     if closed_count > 0:
         trades_df.to_csv(TRADES_FILE, index=False)
     return closed_count
@@ -706,7 +721,6 @@ with tab1:
     st.subheader("Trades & PnL Log")
     trades_df = safe_read_csv(TRADES_FILE, TRADE_COLS)
     if not trades_df.empty and "PnL_Points" in trades_df.columns:
-        trades_df["PnL_Points"] = pd.to_numeric(trades_df["PnL_Points"], errors="coerce").fillna(0.0)
         total_pnl = float(trades_df["PnL_Points"].sum())
     else:
         total_pnl = 0.0
