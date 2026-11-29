@@ -8,13 +8,14 @@ import requests
 import streamlit as st
 import plotly.graph_objects as go
 
-st.set_page_config(page_title="BTC 16 EMA Candlestick Terminal", layout="wide")
+st.set_page_config(page_title="BTC 16 EMA Window Terminal", layout="wide")
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
 TRADES_FILE = "btc_trades_log.csv"
 COI_FILE = "btc_coi_log.csv"
 BASELINE_FILE = "btc_130pm_baseline.json"
+SETTINGS_FILE = "btc_algo_settings.json"
 
 DERIBIT_BASE = "https://www.deribit.com" + "/api/v2/public/"
 DELTA_BASE = "https://api.india.delta.exchange" + "/v2/"
@@ -38,6 +39,30 @@ def get_130pm_cycle_key(now_dt):
         return now_dt.strftime("%Y-%m-%d") + "_1330"
     prev_day = now_dt - timedelta(days=1)
     return prev_day.strftime("%Y-%m-%d") + "_1330"
+
+
+def load_window_settings():
+    default_cfg = {"win_6_7_enabled": True, "win_9_1020_enabled": True}
+    if os.path.exists(SETTINGS_FILE):
+        try:
+            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return {
+                        "win_6_7_enabled": bool(data.get("win_6_7_enabled", True)),
+                        "win_9_1020_enabled": bool(data.get("win_9_1020_enabled", True)),
+                    }
+        except Exception:
+            pass
+    return default_cfg
+
+
+def save_window_settings(cfg):
+    try:
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+    except Exception:
+        pass
 
 
 def load_saved_baseline():
@@ -99,6 +124,7 @@ def safe_get_json(url, params=None, timeout=12):
 
 TRADE_COLS = [
     "Date",
+    "Window",
     "Side",
     "Symbol",
     "Entry_Time",
@@ -112,7 +138,7 @@ TRADE_COLS = [
     "Status",
 ]
 
-TRADE_STR_COLS = ["Date", "Side", "Symbol", "Entry_Time", "Exit_Time", "Exit_Reason", "Status"]
+TRADE_STR_COLS = ["Date", "Window", "Side", "Symbol", "Entry_Time", "Exit_Time", "Exit_Reason", "Status"]
 TRADE_NUM_COLS = ["Entry_Price", "SL_Price", "Target_Price", "Exit_Price", "PnL_Points"]
 
 COI_COLS = ["Time", "Cycle", "BTC_Price", "Call_COI", "Put_COI", "Trend"]
@@ -142,6 +168,17 @@ def safe_read_csv(path, columns=None):
 
 if not os.path.exists(TRADES_FILE):
     pd.DataFrame(columns=TRADE_COLS).to_csv(TRADES_FILE, index=False)
+
+
+def get_active_window_name(now_dt, cfg):
+    mins = now_dt.hour * 60 + now_dt.minute
+    # 6:00 PM (18:00 = 1080 min) se 7:00 PM (19:00 = 1140 min) tak
+    if 1080 <= mins < 1140:
+        return "6PM_7PM" if cfg.get("win_6_7_enabled", True) else None
+    # 9:00 PM (21:00 = 1260 min) se 10:20 PM (22:20 = 1340 min) tak
+    if 1260 <= mins <= 1340:
+        return "9PM_1020PM" if cfg.get("win_9_1020_enabled", True) else None
+    return None
 
 
 def get_deribit_data(now_dt, cycle_key, force_reset=False):
@@ -270,7 +307,7 @@ def fetch_delta_candles_range(start_ts, end_ts, resolution="5m", symbol="BTCUSD"
 
 def analyze_16ema_setup(candles_df):
     if candles_df.empty or len(candles_df) < 2:
-        return 0.0, "Waiting for 5m candles", None, None, None
+        return 0.0, "Waiting for 5m candles", None, None
 
     last_closed = candles_df.iloc[-2]
     current_live = candles_df.iloc[-1]
@@ -282,13 +319,13 @@ def analyze_16ema_setup(candles_df):
 
     if touched:
         msg = (
-            f"16 EMA Touch Candle Confirmed | Touch High: ${touch_high:,.2f} (Bullish Breakout > High within 1-5 candles) "
-            f"| Touch Low: ${touch_low:,.2f} (Bearish Breakout < Low within 1-5 candles)"
+            f"16 EMA Touch Candle | High: ${touch_high:,.2f} (Bullish > High in 1-5 candles) "
+            f"| Low: ${touch_low:,.2f} (Bearish < Low in 1-5 candles)"
         )
     else:
-        msg = "No 16 EMA touch on last closed 5m candle | Waiting for touch + breakout within 1-5 candles"
+        msg = "Waiting for 5m 16 EMA touch + breakout within 1-5 candles"
 
-    return ema_now, msg, touch_high, touch_low, touched
+    return ema_now, msg, touch_high, touch_low
 
 
 def build_candlestick_ema_figure(candles_df, touch_high=None, touch_low=None, title="BTC 5m Candlestick + 16 EMA"):
@@ -320,19 +357,9 @@ def build_candlestick_ema_figure(candles_df, touch_high=None, touch_low=None, ti
     )
 
     if touch_high is not None:
-        fig.add_hline(
-            y=touch_high,
-            line_dash="dot",
-            line_color="#16a34a",
-            annotation_text=f"Touch High: {touch_high:,.1f}",
-        )
+        fig.add_hline(y=touch_high, line_dash="dot", line_color="#16a34a", annotation_text=f"High: {touch_high:,.1f}")
     if touch_low is not None:
-        fig.add_hline(
-            y=touch_low,
-            line_dash="dot",
-            line_color="#dc2626",
-            annotation_text=f"Touch Low: {touch_low:,.1f}",
-        )
+        fig.add_hline(y=touch_low, line_dash="dot", line_color="#dc2626", annotation_text=f"Low: {touch_low:,.1f}")
 
     fig.update_layout(
         title=title,
@@ -391,7 +418,7 @@ def build_center_strike_chain(calls_df, puts_df, spot_price, center_col="Strike"
     return merged[call_cols + ["ATM", center_col] + put_cols], atm_val
 
 
-def place_manual_trade(side, btc_price, delta_df, now_dt):
+def place_manual_trade(window_label, side, btc_price, delta_df, now_dt):
     today_str = now_dt.strftime("%Y-%m-%d")
     raw_strike = btc_price - 1000 if side == "BULLISH" else btc_price + 1000
     strike = round(raw_strike / 200) * 200
@@ -415,7 +442,8 @@ def place_manual_trade(side, btc_price, delta_df, now_dt):
         [
             {
                 "Date": str(today_str),
-                "Side": str(f"MANUAL: {side} ({'PE Sell' if side == 'BULLISH' else 'CE Sell'})"),
+                "Window": str(window_label),
+                "Side": str(f"{side} ({'PE Sell' if side == 'BULLISH' else 'CE Sell'})"),
                 "Symbol": str(sym),
                 "Entry_Time": str(now_dt.strftime("%H:%M:%S")),
                 "Entry_Price": float(entry_price),
@@ -610,7 +638,9 @@ def run_backtest(bt_candles, coi_df, use_saved_coi, manual_trend, sl_pts, decay_
     return pd.DataFrame(trades)
 
 
-st.title("BTC 16 EMA Candlestick Terminal + ATM Chain + Backtest")
+st.title("BTC 16 EMA Window Terminal + ATM Chain + Backtest")
+
+win_cfg = load_window_settings()
 
 top_c1, top_c2, top_c3 = st.columns([1, 1, 1])
 with top_c1:
@@ -631,7 +661,8 @@ now_ts = int(time.time())
 candles = fetch_delta_candles_range(now_ts - (60 * 5 * 100), now_ts, resolution="5m", symbol="BTCUSD")
 delta_df = get_delta_tickers()
 
-ema16_val, ema_status_msg, touch_high_val, touch_low_val, touched_flag = analyze_16ema_setup(candles)
+ema16_val, ema_status_msg, touch_high_val, touch_low_val = analyze_16ema_setup(candles)
+active_win_now = get_active_window_name(now_dt, win_cfg)
 
 if btc_price > 0:
     pd.DataFrame(
@@ -654,7 +685,7 @@ open_trades_cnt = (
 
 tab1, tab2, tab3 = st.tabs(
     [
-        "Trading Terminal (Candles + 16 EMA)",
+        "Trading Terminal (Windows + Candles + 16 EMA)",
         "Option Chain (CALL | ATM STRIKE | PUT)",
         "Backtest (Delta + COI Data)",
     ]
@@ -662,8 +693,20 @@ tab1, tab2, tab3 = st.tabs(
 
 with tab1:
     st.caption(
-        f"IST: {now_dt.strftime('%H:%M:%S')} | 24h COI Cycle (1:30 PM Reset): {cycle_key} | Baseline: {base_saved_at} ({base_source}) | Deribit Exp: {deribit_exp}"
+        f"IST: {now_dt.strftime('%H:%M:%S')} | 24h COI Cycle (1:30 PM Reset): {cycle_key} | Baseline: {base_saved_at} ({base_source}) | Active Window: {active_win_now or 'OFF / Outside Window'}"
     )
+
+    st.subheader("Auto Entry Time-Windows (ON / OFF)")
+    w1, w2 = st.columns(2)
+    with w1:
+        s1 = st.toggle("Window 1: 6:00 PM – 7:00 PM IST (Max 1 Trade)", value=win_cfg["win_6_7_enabled"])
+    with w2:
+        s2 = st.toggle("Window 2: 9:00 PM – 10:20 PM IST", value=win_cfg["win_9_1020_enabled"])
+
+    if s1 != win_cfg["win_6_7_enabled"] or s2 != win_cfg["win_9_1020_enabled"]:
+        win_cfg = {"win_6_7_enabled": bool(s1), "win_9_1020_enabled": bool(s2)}
+        save_window_settings(win_cfg)
+        st.success("Window ON/OFF settings saved.")
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("BTC Spot Price", f"${btc_price:,.2f}" if btc_price > 0 else "No API Data")
@@ -671,21 +714,18 @@ with tab1:
     m3.metric("30% COI Trend", trend)
     m4.metric("Open Trades", str(open_trades_cnt))
 
-    st.info(
-        f"**Rules:** Deribit ATM +-1000 COI (30% rule, 24h from 1:30 PM IST) + Delta 5m 16 EMA touch & breakout within 1-5 candles "
-        f"(Spot +-1000 Sell, +100 pts SL, 70% Decay Target, 1:00 AM IST Exit). | **Status:** {ema_status_msg}"
-    )
+    st.info(f"**16 EMA Status:** {ema_status_msg}")
 
     st.subheader("1-Click Manual Trade & 1-Click Exit")
     act1, act2, act3 = st.columns(3)
     with act1:
         if st.button("1-Click SELL PUT (Bullish)", use_container_width=True):
-            sym, pr = place_manual_trade("BULLISH", btc_price, delta_df, now_dt)
+            sym, pr = place_manual_trade("MANUAL", "BULLISH", btc_price, delta_df, now_dt)
             st.success(f"Entered SELL PUT: {sym} @ ${pr}")
             st.rerun()
     with act2:
         if st.button("1-Click SELL CALL (Bearish)", use_container_width=True):
-            sym, pr = place_manual_trade("BEARISH", btc_price, delta_df, now_dt)
+            sym, pr = place_manual_trade("MANUAL", "BEARISH", btc_price, delta_df, now_dt)
             st.success(f"Entered SELL CALL: {sym} @ ${pr}")
             st.rerun()
     with act3:
