@@ -1,4 +1,5 @@
 import os
+import json
 import time
 from io import StringIO
 from datetime import datetime, timedelta, timezone
@@ -12,6 +13,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 
 TRADES_FILE = "btc_trades_log.csv"
 COI_FILE = "btc_coi_log.csv"
+BASELINE_FILE = "btc_130pm_baseline.json"
 
 DERIBIT_BASE = "https://www.deribit.com" + "/api/v2/public/"
 DELTA_BASE = "https://api.india.delta.exchange" + "/v2/"
@@ -35,6 +37,32 @@ def get_130pm_cycle_key(now_dt):
         return now_dt.strftime("%Y-%m-%d") + "_1330"
     prev_day = now_dt - timedelta(days=1)
     return prev_day.strftime("%Y-%m-%d") + "_1330"
+
+
+def load_saved_baseline():
+    if os.path.exists(BASELINE_FILE):
+        try:
+            with open(BASELINE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+    return {"cycle_key": None, "saved_at": None, "oi_map": {}}
+
+
+def save_baseline_to_disk(cycle_key, oi_map, now_dt):
+    payload = {
+        "cycle_key": cycle_key,
+        "saved_at": now_dt.strftime("%Y-%m-%d %H:%M:%S IST"),
+        "oi_map": {str(k): float(v) for k, v in oi_map.items()},
+    }
+    try:
+        with open(BASELINE_FILE, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+    except Exception:
+        pass
+    return payload
 
 
 def safe_get_json(url, params=None, timeout=12):
@@ -77,18 +105,12 @@ TRADE_COLS = [
 
 COI_COLS = ["Time", "Cycle", "BTC_Price", "Call_COI", "Put_COI", "Trend"]
 
-if "baseline_oi" not in st.session_state:
-    st.session_state.baseline_oi = {}
-    st.session_state.cycle_key = None
-
 if not os.path.exists(TRADES_FILE):
     pd.DataFrame(columns=TRADE_COLS).to_csv(TRADES_FILE, index=False)
 
 
-def get_deribit_data(now_dt, cycle_key):
-    if st.session_state.cycle_key != cycle_key:
-        st.session_state.baseline_oi = {}
-        st.session_state.cycle_key = cycle_key
+def get_deribit_data(now_dt, cycle_key, force_reset=False):
+    saved = load_saved_baseline()
 
     idx_res = safe_get_json(DERIBIT_BASE + "get_index_price", {"index_name": "btc_usd"})
     btc_price = float((idx_res.get("result") or {}).get("index_price") or 0.0)
@@ -123,7 +145,7 @@ def get_deribit_data(now_dt, cycle_key):
 
     df = pd.DataFrame(rows)
     if df.empty or btc_price <= 0:
-        return btc_price, "NEUTRAL", 0.0, 0.0, "N/A", df
+        return btc_price, "NEUTRAL", 0.0, 0.0, "N/A", df, saved.get("saved_at") or "Not Set"
 
     try:
         expiries = sorted(df["expiry"].unique(), key=lambda x: datetime.strptime(x, "%d%b%y"))
@@ -134,10 +156,19 @@ def get_deribit_data(now_dt, cycle_key):
     target_exp = expiries[1] if after_130 and len(expiries) > 1 else expiries[0]
     df_exp = df[df["expiry"] == target_exp].copy()
 
-    if not st.session_state.baseline_oi:
-        st.session_state.baseline_oi = dict(zip(df_exp["instrument"], df_exp["oi"]))
+    need_new_baseline = (
+        force_reset
+        or saved.get("cycle_key") != cycle_key
+        or not isinstance(saved.get("oi_map"), dict)
+        or len(saved.get("oi_map") or {}) == 0
+    )
 
-    df_exp["prev_oi"] = df_exp["instrument"].map(st.session_state.baseline_oi).fillna(df_exp["oi"])
+    if need_new_baseline:
+        oi_map = dict(zip(df_exp["instrument"], df_exp["oi"]))
+        saved = save_baseline_to_disk(cycle_key, oi_map, now_dt)
+
+    oi_lookup = saved.get("oi_map") or {}
+    df_exp["prev_oi"] = df_exp["instrument"].map(oi_lookup).fillna(df_exp["oi"])
     df_exp["coi"] = (df_exp["oi"] - df_exp["prev_oi"]).round(2)
 
     df_range = df_exp[(df_exp["strike"] >= btc_price - 1000) & (df_exp["strike"] <= btc_price + 1000)]
@@ -150,7 +181,7 @@ def get_deribit_data(now_dt, cycle_key):
     elif put_coi > 0 and ((call_coi <= 0 and put_coi > 5) or (call_coi > 0 and ((put_coi - call_coi) / call_coi) * 100 >= 30)):
         trend = "BULLISH"
 
-    return btc_price, trend, call_coi, put_coi, target_exp, df_exp
+    return btc_price, trend, call_coi, put_coi, target_exp, df_exp, saved.get("saved_at") or "Active"
 
 
 def fetch_delta_candles_range(start_ts, end_ts, resolution="5m", symbol="BTCUSD"):
@@ -414,18 +445,15 @@ with top_c1:
     if st.button("Refresh Live Data Now", use_container_width=True):
         st.rerun()
 with top_c2:
-    if st.button("Reset CSV Logs", use_container_width=True):
-        for f_path in [COI_FILE, TRADES_FILE]:
-            if os.path.exists(f_path):
-                os.remove(f_path)
-        pd.DataFrame(columns=TRADE_COLS).to_csv(TRADES_FILE, index=False)
-        st.success("CSV logs reset ho gaye.")
+    force_base_reset = st.button("Reset COI Baseline Now", use_container_width=True)
 with top_c3:
     auto_refresh = st.checkbox("Auto-refresh every 30s", value=False)
 
 now_dt = get_ist_now()
 cycle_key = get_130pm_cycle_key(now_dt)
-btc_price, trend, call_coi, put_coi, deribit_exp, deribit_df = get_deribit_data(now_dt, cycle_key)
+btc_price, trend, call_coi, put_coi, deribit_exp, deribit_df, base_saved_at = get_deribit_data(
+    now_dt, cycle_key, force_reset=force_base_reset
+)
 
 now_ts = int(time.time())
 candles = fetch_delta_candles_range(now_ts - (60 * 5 * 80), now_ts, resolution="5m", symbol="BTCUSD")
@@ -457,7 +485,7 @@ tab1, tab2, tab3 = st.tabs(
 
 with tab1:
     st.caption(
-        f"IST: {now_dt.strftime('%H:%M:%S')} | 24h COI Cycle (1:30 PM Reset): {cycle_key} | Deribit Exp: {deribit_exp} | 5m 16 EMA: ${ema16_val:,.2f}"
+        f"IST: {now_dt.strftime('%H:%M:%S')} | 24h COI Cycle (1:30 PM Reset): {cycle_key} (Baseline: {base_saved_at}) | Deribit Exp: {deribit_exp} | 5m 16 EMA: ${ema16_val:,.2f}"
     )
 
     m1, m2 = st.columns(2)
@@ -469,16 +497,13 @@ with tab1:
     m4.metric("Put COI (ATM +-1000)", f"{put_coi:,.2f} BTC")
 
     st.subheader("1-Click Manual Trade (Spot +- 1000 Sell)")
-    b1, b2, b3 = st.columns(3)
+    b1, b2 = st.columns(2)
     if b1.button("Manual Sell PUT (Bullish)", use_container_width=True):
         sym, pr = place_manual_trade("BULLISH", btc_price, delta_df, now_dt)
         st.success(f"Placed: {sym} @ ${pr}")
     if b2.button("Manual Sell CALL (Bearish)", use_container_width=True):
         sym, pr = place_manual_trade("BEARISH", btc_price, delta_df, now_dt)
         st.success(f"Placed: {sym} @ ${pr}")
-    if b3.button("Reset COI Baseline Now", use_container_width=True):
-        st.session_state.baseline_oi = {}
-        st.info("Baseline OI Reset!")
 
     coi_hist = safe_read_csv(COI_FILE, COI_COLS)
     if not coi_hist.empty and {"Time", "Call_COI", "Put_COI"}.issubset(coi_hist.columns):
