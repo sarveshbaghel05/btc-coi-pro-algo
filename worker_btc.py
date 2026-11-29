@@ -12,7 +12,7 @@ TRADES_FILE = "btc_trades_log.csv"
 COI_FILE = "btc_coi_log.csv"
 CANDLES_FILE = "btc_5m_candles_log.csv"
 BASELINE_FILE = "btc_130pm_baseline.json"
-WINDOW_CFG_FILE = "algo_window_settings.json"
+SETTINGS_FILE = "btc_algo_settings.json"
 
 DERIBIT_BASE = "https://www.deribit.com" + "/api/v2/public/"
 DELTA_BASE = "https://api.india.delta.exchange" + "/v2/"
@@ -44,6 +44,7 @@ TRADE_COLS = [
     "PnL_Points",
     "Status",
 ]
+
 TRADE_STR_COLS = ["Date", "Window", "Side", "Symbol", "Entry_Time", "Exit_Time", "Exit_Reason", "Status"]
 TRADE_NUM_COLS = ["Entry_Price", "SL_Price", "Target_Price", "Exit_Price", "PnL_Points"]
 
@@ -61,27 +62,27 @@ def get_130pm_cycle_key(now_dt):
 
 
 def load_window_settings():
-    defaults = {"win_6_7_enabled": True, "win_9_1020_enabled": True}
-    if os.path.exists(WINDOW_CFG_FILE):
+    default_cfg = {"win_6_7_enabled": True, "win_9_1020_enabled": True}
+    if os.path.exists(SETTINGS_FILE):
         try:
-            with open(WINDOW_CFG_FILE, "r", encoding="utf-8") as f:
+            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if isinstance(data, dict):
-                    defaults["win_6_7_enabled"] = bool(data.get("win_6_7_enabled", True))
-                    defaults["win_9_1020_enabled"] = bool(data.get("win_9_1020_enabled", True))
+                    return {
+                        "win_6_7_enabled": bool(data.get("win_6_7_enabled", True)),
+                        "win_9_1020_enabled": bool(data.get("win_9_1020_enabled", True)),
+                    }
         except Exception:
             pass
-    return defaults
+    return default_cfg
 
 
-def get_active_window(now_dt, settings):
-    mins_from_midnight = now_dt.hour * 60 + now_dt.minute
-    # 6:00 PM (18:00 = 1080) se 7:00 PM (19:00 = 1140) ke andar
-    if 1080 <= mins_from_midnight < 1140:
-        return "6PM_to_7PM" if settings.get("win_6_7_enabled", True) else None
-    # 9:00 PM (21:00 = 1260) se 10:20 PM (22:20 = 1340) ke andar
-    if 1260 <= mins_from_midnight <= 1340:
-        return "9PM_to_1020PM" if settings.get("win_9_1020_enabled", True) else None
+def get_active_window(now_dt, cfg):
+    mins = now_dt.hour * 60 + now_dt.minute
+    if 1080 <= mins < 1140:
+        return "6PM_7PM" if cfg.get("win_6_7_enabled", True) else None
+    if 1260 <= mins <= 1340:
+        return "9PM_1020PM" if cfg.get("win_9_1020_enabled", True) else None
     return None
 
 
@@ -158,34 +159,64 @@ def save_daily_snapshots_to_github(now_dt, df_exp, candles):
         push_file_to_github(c_local, f"data/{c_local}")
 
 
-def get_deribit_data(now_dt, cycle_key, state):
-    if state["cycle_key"] != cycle_key:
-        state["baseline_oi"] = {}
-        state["cycle_key"] = cycle_key
+def load_saved_baseline():
+    if os.path.exists(BASELINE_FILE):
+        try:
+            with open(BASELINE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+    return {"cycle_key": None, "saved_at": None, "source": "None", "oi_map": {}}
 
-    idx_url = DERIBIT_BASE + "get_index_price?index_name=btc_usd"
-    idx_res = requests.get(idx_url, headers=HEADERS, timeout=10).json()
+
+def save_baseline_to_disk(cycle_key, oi_map, now_dt, source="Live Snapshot"):
+    payload = {
+        "cycle_key": cycle_key,
+        "saved_at": now_dt.strftime("%Y-%m-%d %H:%M:%S IST"),
+        "source": source,
+        "oi_map": {str(k): float(v) for k, v in oi_map.items()},
+    }
+    try:
+        with open(BASELINE_FILE, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+    except Exception:
+        pass
+    return payload
+
+
+def get_deribit_data(now_dt, cycle_key):
+    saved = load_saved_baseline()
+
+    idx_res = requests.get(DERIBIT_BASE + "get_index_price?index_name=btc_usd", headers=HEADERS, timeout=10).json()
     btc_price = float((idx_res.get("result") or {}).get("index_price") or 0.0)
 
-    book_url = DERIBIT_BASE + "get_book_summary_by_currency?currency=BTC&kind=option"
-    book_res = requests.get(book_url, headers=HEADERS, timeout=10).json()
+    book_res = requests.get(
+        DERIBIT_BASE + "get_book_summary_by_currency?currency=BTC&kind=option",
+        headers=HEADERS,
+        timeout=10,
+    ).json()
+    items = book_res.get("result") or []
 
     rows = []
-    for item in book_res.get("result") or []:
-        parts = str(item.get("instrument_name") or "").split("-")
+    for item in items:
+        name = str(item.get("instrument_name") or "")
+        parts = name.split("-")
         if len(parts) == 4:
             try:
                 strike_val = float(parts[2])
             except ValueError:
                 continue
+            mark_raw = float(item.get("mark_price") or 0.0)
             rows.append(
                 {
-                    "instrument": item["instrument_name"],
+                    "instrument": name,
                     "expiry": parts[1],
                     "strike": strike_val,
                     "type": parts[3],
                     "oi": float(item.get("open_interest") or 0.0),
-                    "mark_usd": round(float(item.get("mark_price") or 0.0) * btc_price, 2),
+                    "mark_usd": round(mark_raw * btc_price, 2) if btc_price > 0 else 0.0,
                     "iv": round(float(item.get("mark_iv") or 0.0), 1),
                 }
             )
@@ -194,32 +225,22 @@ def get_deribit_data(now_dt, cycle_key, state):
     if df.empty or btc_price <= 0:
         return btc_price, "NEUTRAL", 0.0, 0.0, "N/A", df
 
-    try:
-        expiries = sorted(df["expiry"].unique(), key=lambda x: datetime.strptime(x, "%d%b%y"))
-    except Exception:
-        expiries = sorted(df["expiry"].unique())
-
+    expiries = sorted(df["expiry"].unique(), key=lambda x: datetime.strptime(x, "%d%b%y"))
     after_130 = (now_dt.hour == 13 and now_dt.minute >= 30) or now_dt.hour > 13
     target_exp = expiries[1] if after_130 and len(expiries) > 1 else expiries[0]
     df_exp = df[df["expiry"] == target_exp].copy()
 
-    if not state["baseline_oi"]:
-        state["baseline_oi"] = dict(zip(df_exp["instrument"], df_exp["oi"]))
-        try:
-            with open(BASELINE_FILE, "w", encoding="utf-8") as f:
-                json.dump(
-                    {
-                        "cycle_key": cycle_key,
-                        "saved_at": now_dt.strftime("%Y-%m-%d %H:%M:%S IST"),
-                        "source": "Worker 1:30 PM Cycle",
-                        "oi_map": state["baseline_oi"],
-                    },
-                    f,
-                )
-        except Exception:
-            pass
+    need_new_baseline = (
+        saved.get("cycle_key") != cycle_key
+        or not isinstance(saved.get("oi_map"), dict)
+        or len(saved.get("oi_map") or {}) == 0
+    )
+    if need_new_baseline:
+        oi_map = dict(zip(df_exp["instrument"], df_exp["oi"]))
+        saved = save_baseline_to_disk(cycle_key, oi_map, now_dt, source="Worker 1:30 PM Snapshot")
 
-    df_exp["prev_oi"] = df_exp["instrument"].map(state["baseline_oi"]).fillna(df_exp["oi"])
+    oi_lookup = saved.get("oi_map") or {}
+    df_exp["prev_oi"] = df_exp["instrument"].map(oi_lookup).fillna(df_exp["oi"])
     df_exp["coi"] = (df_exp["oi"] - df_exp["prev_oi"]).round(2)
 
     df_range = df_exp[(df_exp["strike"] >= btc_price - 1000) & (df_exp["strike"] <= btc_price + 1000)]
@@ -325,31 +346,32 @@ def record_trade(window_name, side, btc_price, delta_df, now_dt):
     trades_df = pd.concat([trades_df, new_row], ignore_index=True)
     trades_df.to_csv(TRADES_FILE, index=False)
     send_telegram(
-        f"BTC AUTO ENTRY [{window_name}]\n{sym} ({'PE Sell' if side == 'BULLISH' else 'CE Sell'})\nEntry: ${entry_price} | SL: ${sl_price} | Target: ${target_price}"
+        f"BTC ENTRY [{window_name}]\n{sym} ({'PE Sell' if side == 'BULLISH' else 'CE Sell'})\nEntry: ${entry_price} | SL: ${sl_price} | Target: ${target_price}"
     )
 
 
 def close_all_open_trades(trades_df, delta_df, now_dt, reason):
     changed = False
+    exit_t_str = str(now_dt.strftime("%H:%M:%S"))
     for idx in trades_df.index[trades_df["Status"] == "OPEN"].tolist():
         sym = str(trades_df.at[idx, "Symbol"])
         entry_p = float(trades_df.at[idx, "Entry_Price"] or 150.0)
-        curr_price = entry_p
+        curr_p = entry_p
         if not delta_df.empty:
             match_t = delta_df[delta_df["symbol"] == sym]
             if not match_t.empty:
                 mp = float(match_t.iloc[0]["mark_price"])
                 if mp > 0:
-                    curr_price = mp
+                    curr_p = mp
 
-        pnl = float(round(entry_p - curr_price, 2))
-        trades_df.at[idx, "Exit_Time"] = str(now_dt.strftime("%H:%M:%S"))
-        trades_df.at[idx, "Exit_Price"] = float(curr_price)
+        pnl = float(round(entry_p - curr_p, 2))
+        trades_df.at[idx, "Exit_Time"] = exit_t_str
+        trades_df.at[idx, "Exit_Price"] = float(curr_p)
         trades_df.at[idx, "Exit_Reason"] = str(reason)
         trades_df.at[idx, "PnL_Points"] = pnl
         trades_df.at[idx, "Status"] = "CLOSED"
         changed = True
-        send_telegram(f"BTC EXIT: {sym}\nReason: {reason}\nExit: ${curr_price} | PnL: {pnl} pts")
+        send_telegram(f"BTC EXIT: {sym}\nReason: {reason}\nExit: ${curr_p} | PnL: {pnl} pts")
 
     if changed:
         trades_df.to_csv(TRADES_FILE, index=False)
@@ -358,43 +380,44 @@ def close_all_open_trades(trades_df, delta_df, now_dt, reason):
 
 def manage_open_trades(trades_df, delta_df, now_dt):
     changed = False
+    exit_t_str = str(now_dt.strftime("%H:%M:%S"))
     for idx in trades_df.index[trades_df["Status"] == "OPEN"].tolist():
         sym = str(trades_df.at[idx, "Symbol"])
         entry_p = float(trades_df.at[idx, "Entry_Price"] or 150.0)
         sl_p = float(trades_df.at[idx, "SL_Price"] or (entry_p + 100.0))
         tgt_p = float(trades_df.at[idx, "Target_Price"] or (entry_p * 0.30))
 
-        curr_price = entry_p
+        curr_p = entry_p
         if not delta_df.empty:
             match_t = delta_df[delta_df["symbol"] == sym]
             if not match_t.empty:
                 mp = float(match_t.iloc[0]["mark_price"])
                 if mp > 0:
-                    curr_price = mp
+                    curr_p = mp
 
         exit_reason = None
-        if curr_price >= sl_p:
+        if curr_p >= sl_p:
             exit_reason = "SL_HIT (+100 pts)"
-        elif curr_price <= tgt_p:
+        elif curr_p <= tgt_p:
             exit_reason = "TARGET_HIT (70% Decay)"
         elif now_dt.hour == 1 and now_dt.minute >= 0:
             exit_reason = "TIME_EXIT (1:00 AM IST)"
 
         if exit_reason:
-            pnl = float(round(entry_p - curr_price, 2))
-            trades_df.at[idx, "Exit_Time"] = str(now_dt.strftime("%H:%M:%S"))
-            trades_df.at[idx, "Exit_Price"] = float(curr_price)
-            trades_df.at[idx, "Exit_Reason"] = str(exit_reason)
+            pnl = float(round(entry_p - curr_p, 2))
+            trades_df.at[idx, "Exit_Time"] = exit_t_str
+            trades_df.at[idx, "Exit_Price"] = float(curr_p)
+            trades_df.at[idx, "Exit_Reason"] = exit_reason
             trades_df.at[idx, "PnL_Points"] = pnl
             trades_df.at[idx, "Status"] = "CLOSED"
             changed = True
-            send_telegram(f"BTC EXIT: {sym}\nReason: {exit_reason}\nExit: ${curr_price} | PnL: {pnl} pts")
+            send_telegram(f"BTC EXIT: {sym}\nReason: {exit_reason}\nExit: ${curr_p} | PnL: {pnl} pts")
 
     if changed:
         trades_df.to_csv(TRADES_FILE, index=False)
 
 
-def poll_telegram_commands(state, now_dt, btc_price, trend, call_coi, put_coi, ema16_val, delta_df):
+def poll_telegram_commands(state, now_dt, btc_price, trend, call_coi, put_coi, ema16_val, delta_df, cfg):
     if not TELEGRAM_BOT_TOKEN:
         return
     try:
@@ -415,14 +438,12 @@ def poll_telegram_commands(state, now_dt, btc_price, trend, call_coi, put_coi, e
                 trades_df = safe_read_trades()
                 open_cnt = len(trades_df[trades_df["Status"] == "OPEN"])
                 net_pnl = float(trades_df["PnL_Points"].sum()) if not trades_df.empty else 0.0
-                w_cfg = load_window_settings()
                 reply = (
                     f"BTC STATUS ({now_dt.strftime('%H:%M:%S')} IST)\n"
                     f"Spot: ${btc_price:,.2f} | 5m 16 EMA: ${ema16_val:,.2f}\n"
                     f"30% COI Trend: {trend}\n"
                     f"Call COI: {call_coi:,.2f} | Put COI: {put_coi:,.2f}\n"
-                    f"6-7 PM Auto: {'ON' if w_cfg['win_6_7_enabled'] else 'OFF'} | "
-                    f"9-10:20 PM Auto: {'ON' if w_cfg['win_9_1020_enabled'] else 'OFF'}\n"
+                    f"6-7PM: {'ON' if cfg.get('win_6_7_enabled') else 'OFF'} | 9-10:20PM: {'ON' if cfg.get('win_9_1020_enabled') else 'OFF'}\n"
                     f"Open Trades: {open_cnt} | Total PnL: {net_pnl:,.2f} pts"
                 )
                 send_telegram(reply)
@@ -439,8 +460,6 @@ def poll_telegram_commands(state, now_dt, btc_price, trend, call_coi, put_coi, e
 def main():
     safe_read_trades()
     state = {
-        "cycle_key": None,
-        "baseline_oi": {},
         "setup_dir": None,
         "touch_candle_time": None,
         "touch_high": None,
@@ -449,12 +468,16 @@ def main():
         "last_save_ts": 0,
     }
 
-    send_telegram("BTC 24/7 Worker Started (6-7 PM & 9-10:20 PM windows enabled).")
+    send_telegram("BTC 24/7 Worker Started (6-7PM & 9-10:20PM windows + /status + /exit).")
     while True:
         try:
             now_dt = get_ist_now()
+            today_str = now_dt.strftime("%Y-%m-%d")
             cycle_key = get_130pm_cycle_key(now_dt)
-            btc_price, trend, call_coi, put_coi, _, df_exp = get_deribit_data(now_dt, cycle_key, state)
+            cfg = load_window_settings()
+            active_win = get_active_window(now_dt, cfg)
+
+            btc_price, trend, call_coi, put_coi, _, df_exp = get_deribit_data(now_dt, cycle_key)
             candles = get_delta_candles()
             delta_df = get_delta_tickers()
 
@@ -479,10 +502,7 @@ def main():
 
             trades_df = safe_read_trades()
             manage_open_trades(trades_df, delta_df, now_dt)
-            poll_telegram_commands(state, now_dt, btc_price, trend, call_coi, put_coi, ema16_val, delta_df)
-
-            w_cfg = load_window_settings()
-            active_win = get_active_window(now_dt, w_cfg)
+            poll_telegram_commands(state, now_dt, btc_price, trend, call_coi, put_coi, ema16_val, delta_df, cfg)
 
             if active_win and len(candles) >= 2 and trend in ["BULLISH", "BEARISH"]:
                 last_closed = candles.iloc[-2]
@@ -503,9 +523,9 @@ def main():
                         state["touch_high"] = None
                         state["touch_low"] = None
                     elif 1 <= candles_since_touch <= 5:
+                        # 6-7 PM window mein max 1 trade; 9-10:20 PM window mein ON hone par conditions poori hone par entry
                         already_in_win = not trades_df[
-                            (trades_df["Date"] == now_dt.strftime("%Y-%m-%d"))
-                            & (trades_df["Window"] == active_win)
+                            (trades_df["Date"] == today_str) & (trades_df["Window"] == active_win)
                         ].empty
 
                         if not already_in_win:
