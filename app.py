@@ -51,7 +51,7 @@ def load_saved_baseline():
     return {"cycle_key": None, "saved_at": None, "source": "None", "oi_map": {}}
 
 
-def save_baseline_to_disk(cycle_key, oi_map, now_dt, source="Fresh Snapshot"):
+def save_baseline_to_disk(cycle_key, oi_map, now_dt, source="Live Snapshot"):
     payload = {
         "cycle_key": cycle_key,
         "saved_at": now_dt.strftime("%Y-%m-%d %H:%M:%S IST"),
@@ -76,7 +76,12 @@ def load_earliest_cycle_oi_from_github(cycle_key):
         if r.status_code == 200:
             d_df = pd.read_csv(StringIO(r.text), on_bad_lines="skip")
             if {"instrument", "oi"}.issubset(d_df.columns) and not d_df.empty:
-                return dict(zip(d_df["instrument"].astype(str), pd.to_numeric(d_df["oi"], errors="coerce").fillna(0.0)))
+                return dict(
+                    zip(
+                        d_df["instrument"].astype(str),
+                        pd.to_numeric(d_df["oi"], errors="coerce").fillna(0.0),
+                    )
+                )
     except Exception:
         pass
     return None
@@ -162,7 +167,16 @@ def get_deribit_data(now_dt, cycle_key, force_reset=False):
 
     df = pd.DataFrame(rows)
     if df.empty or btc_price <= 0:
-        return btc_price, "NEUTRAL", 0.0, 0.0, "N/A", df, saved.get("saved_at") or "Not Set", saved.get("source") or "None"
+        return (
+            btc_price,
+            "NEUTRAL",
+            0.0,
+            0.0,
+            "N/A",
+            df,
+            saved.get("saved_at") or "Not Set",
+            saved.get("source") or "None",
+        )
 
     try:
         expiries = sorted(df["expiry"].unique(), key=lambda x: datetime.strptime(x, "%d%b%y"))
@@ -197,9 +211,15 @@ def get_deribit_data(now_dt, cycle_key, force_reset=False):
     put_coi = float(df_range[df_range["type"] == "P"]["coi"].sum())
 
     trend = "NEUTRAL"
-    if call_coi > 0 and ((put_coi <= 0 and call_coi > 5) or (put_coi > 0 and ((call_coi - put_coi) / put_coi) * 100 >= 30)):
+    if call_coi > 0 and (
+        (put_coi <= 0 and call_coi > 5)
+        or (put_coi > 0 and ((call_coi - put_coi) / put_coi) * 100 >= 30)
+    ):
         trend = "BEARISH"
-    elif put_coi > 0 and ((call_coi <= 0 and put_coi > 5) or (call_coi > 0 and ((put_coi - call_coi) / call_coi) * 100 >= 30)):
+    elif put_coi > 0 and (
+        (call_coi <= 0 and put_coi > 5)
+        or (call_coi > 0 and ((put_coi - call_coi) / call_coi) * 100 >= 30)
+    ):
         trend = "BULLISH"
 
     return (
@@ -233,6 +253,18 @@ def fetch_delta_candles_range(start_ts, end_ts, resolution="5m", symbol="BTCUSD"
             candles[col] = pd.to_numeric(candles[col], errors="coerce")
     candles["ema16"] = candles["close"].ewm(span=16, adjust=False).mean()
     return candles
+
+
+def get_ema_touch_status(candles_df):
+    if candles_df.empty or len(candles_df) < 2:
+        return 0.0, "Waiting for 5m candles"
+    last_closed = candles_df.iloc[-2]
+    current_live = candles_df.iloc[-1]
+    ema_now = round(float(current_live["ema16"]), 2)
+    touched = bool(float(last_closed["low"]) <= float(last_closed["ema16"]) <= float(last_closed["high"]))
+    if touched:
+        return ema_now, f"Last 5m candle touched 16 EMA (High: {last_closed['high']}, Low: {last_closed['low']}) -> Watch 1-5 candles breakout"
+    return ema_now, "No fresh 16 EMA touch on last closed 5m candle"
 
 
 def get_delta_tickers():
@@ -489,7 +521,7 @@ now_ts = int(time.time())
 candles = fetch_delta_candles_range(now_ts - (60 * 5 * 80), now_ts, resolution="5m", symbol="BTCUSD")
 delta_df = get_delta_tickers()
 
-ema16_val = round(float(candles.iloc[-1]["ema16"]), 2) if not candles.empty and "ema16" in candles.columns else 0.0
+ema16_val, ema_status_msg = get_ema_touch_status(candles)
 
 if btc_price > 0:
     pd.DataFrame(
@@ -505,6 +537,9 @@ if btc_price > 0:
         ]
     ).to_csv(COI_FILE, mode="a", header=not os.path.exists(COI_FILE), index=False)
 
+trades_df = safe_read_csv(TRADES_FILE, TRADE_COLS)
+open_trades_cnt = len(trades_df[trades_df["Status"] == "OPEN"]) if not trades_df.empty and "Status" in trades_df.columns else 0
+
 tab1, tab2, tab3 = st.tabs(
     [
         "Algo & COI Indicator",
@@ -516,6 +551,12 @@ tab1, tab2, tab3 = st.tabs(
 with tab1:
     st.caption(
         f"IST: {now_dt.strftime('%H:%M:%S')} | 24h COI Cycle (1:30 PM Reset): {cycle_key} | Baseline Locked: {base_saved_at} ({base_source}) | Deribit Exp: {deribit_exp} | 5m 16 EMA: ${ema16_val:,.2f}"
+    )
+
+    st.info(
+        f"**Execution Mode:** PAPER LOGGING (Auto-entry & SL/Target/1:00 AM Exit run in `worker_btc.py` for 24/7 pocket/screen-off operation) | **Open Trades:** {open_trades_cnt}\n\n"
+        f"**Active Strategy Rules:** Deribit ATM +-1000 COI (30% dominance, 24h from 1:30 PM IST) + Delta 5m 16 EMA touch & breakout within 1-5 candles (Spot +-1000 Sell, +100 pts SL, 70% Decay Target, 1:00 AM IST Exit).\n\n"
+        f"**5m 16 EMA Status:** {ema_status_msg}"
     )
 
     m1, m2 = st.columns(2)
@@ -545,7 +586,6 @@ with tab1:
             st.line_chart(coi_plot.set_index("Time")[["Call_COI", "Put_COI"]])
 
     st.subheader("Trades & PnL Log")
-    trades_df = safe_read_csv(TRADES_FILE, TRADE_COLS)
     if not trades_df.empty and "PnL_Points" in trades_df.columns:
         trades_df["PnL_Points"] = pd.to_numeric(trades_df["PnL_Points"], errors="coerce").fillna(0.0)
         total_pnl = float(trades_df["PnL_Points"].sum())
