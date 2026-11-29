@@ -14,6 +14,9 @@ def get_ist_now():
 TRADES_FILE = "btc_trades_log.csv"
 COI_FILE = "btc_coi_log.csv"
 
+DERIBIT_BASE = "https://www.deribit.com" + "/api/v2/public/"
+DELTA_BASE = "https://delta.exchange" + "/v2/"
+
 if "baseline_oi" not in st.session_state:
     st.session_state.baseline_oi = {}
     st.session_state.last_reset_date = None
@@ -35,26 +38,28 @@ def get_deribit_full_data():
         st.session_state.baseline_oi = {}
         st.session_state.last_reset_date = today_str
 
-    idx_res = requests.get("https://deribit.com", timeout=10).json()
+    idx_url = DERIBIT_BASE + "get_index_price?index_name=btc_usd"
+    idx_res = requests.get(idx_url, timeout=10).json()
     btc_price = float(idx_res["result"]["index_price"])
 
-    book_res = requests.get("https://deribit.com", timeout=10).json()
+    book_url = DERIBIT_BASE + "get_book_summary_by_currency?currency=BTC&kind=option"
+    book_res = requests.get(book_url, timeout=10).json()
     rows = []
     for item in book_res["result"]:
         parts = item["instrument_name"].split("-")
         if len(parts) == 4:
             rows.append({
                 "instrument": item["instrument_name"],
-                "expiry": parts,
-                "strike": float(parts),
-                "type": parts,
+                "expiry": parts[1],
+                "strike": float(parts[2]),
+                "type": parts[3],
                 "oi": float(item.get("open_interest", 0)),
                 "mark_usd": round(float(item.get("mark_price", 0)) * btc_price, 2),
                 "iv": round(float(item.get("mark_iv", 0)), 1)
             })
     df = pd.DataFrame(rows)
     expiries = sorted(df["expiry"].unique(), key=lambda x: datetime.strptime(x, "%d%b%y"))
-    target_exp = expiries if ((now.hour == 13 and now.minute >= 30) or now.hour > 13) and len(expiries) > 1 else expiries
+    target_exp = expiries[1] if ((now.hour == 13 and now.minute >= 30) or now.hour > 13) and len(expiries) > 1 else expiries[0]
     df_exp = df[df["expiry"] == target_exp].copy()
 
     if not st.session_state.baseline_oi:
@@ -78,14 +83,14 @@ def get_deribit_full_data():
 def get_delta_candles():
     end_ts = int(time.time())
     start_ts = end_ts - (60 * 5 * 50)
-    url = f"https://delta.exchange{start_ts}&end={end_ts}"
+    url = DELTA_BASE + f"history/candles?resolution=5m&symbol=BTCUSD&start={start_ts}&end={end_ts}"
     res = requests.get(url, timeout=10).json()
     candles = pd.DataFrame(res["result"]).sort_values("time").reset_index(drop=True)
     candles["ema16"] = candles["close"].ewm(span=16, adjust=False).mean()
     return candles
 
 def get_delta_tickers():
-    tickers = requests.get("https://delta.exchange", timeout=10).json()["result"]
+    tickers = requests.get(DELTA_BASE + "tickers", timeout=10).json()["result"]
     opt_rows = []
     for t in tickers:
         sym = t.get("symbol", "")
@@ -94,9 +99,9 @@ def get_delta_tickers():
             if len(parts) == 4:
                 opt_rows.append({
                     "symbol": sym,
-                    "type": parts,
-                    "strike": float(parts),
-                    "expiry": parts,
+                    "type": parts[0],
+                    "strike": float(parts[2]),
+                    "expiry": parts[3],
                     "mark_price": round(float(t.get("mark_price", 0)), 2),
                     "oi": float(t.get("oi", 0)),
                     "volume": float(t.get("volume", 0))
@@ -112,8 +117,8 @@ def place_paper_trade(window_name, side, btc_price, delta_df):
 
     matches = delta_df[(delta_df["type"] == opt_type) & (delta_df["strike"] == strike)].sort_values("expiry")
     if not matches.empty:
-        sym = matches.iloc["symbol"]
-        entry_price = float(matches.iloc["mark_price"])
+        sym = matches.iloc[0]["symbol"]
+        entry_price = float(matches.iloc[0]["mark_price"])
     else:
         sym = f"{opt_type}-BTC-{strike}-DAILY"
         entry_price = 150.0
@@ -168,7 +173,7 @@ trades_df = pd.read_csv(TRADES_FILE)
 for idx, row in trades_df[trades_df["Status"] == "OPEN"].iterrows():
     sym = row["Symbol"]
     match_t = delta_df[delta_df["symbol"] == sym]
-    curr_opt_price = float(match_t.iloc["mark_price"]) if not match_t.empty else row["Entry_Price"]
+    curr_opt_price = float(match_t.iloc[0]["mark_price"]) if not match_t.empty else row["Entry_Price"]
 
     exit_reason = None
     if curr_opt_price >= row["SL_Price"]:
@@ -231,6 +236,3 @@ with tab1:
     if b3.button("🔄 Reset COI Baseline", use_container_width=True):
         st.session_state.baseline_oi = {}
         st.info("Baseline OI Reset!")
-
-    if os.path.exists(COI_FILE):
-        coi_hist = pd.read_csv(COI_FILE)
