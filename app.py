@@ -146,85 +146,91 @@ def place_paper_trade(window_name, side, btc_price, delta_df):
 
 st.title("📊 BTC Algo + COI Indicator + Option Chain")
 
-try:
-    now = get_ist_now()
-    today_str = now.strftime("%Y-%m-%d")
-    btc_price, trend, call_coi, put_coi, deribit_exp, deribit_df = get_deribit_full_data()
-    candles = get_delta_candles()
-    delta_df = get_delta_tickers()
+now = get_ist_now()
+today_str = now.strftime("%Y-%m-%d")
+btc_price, trend, call_coi, put_coi, deribit_exp, deribit_df = get_deribit_full_data()
+candles = get_delta_candles()
+delta_df = get_delta_tickers()
 
-    last_closed = candles.iloc[-2]
-    current_live = candles.iloc[-1]
-    ema16_val = round(current_live["ema16"], 2)
+last_closed = candles.iloc[-2]
+current_live = candles.iloc[-1]
+ema16_val = round(current_live["ema16"], 2)
 
-    pd.DataFrame([{
-        "Time": now.strftime("%H:%M:%S"),
-        "BTC_Price": round(btc_price, 2),
-        "Call_COI": round(call_coi, 2),
-        "Put_COI": round(put_coi, 2),
-        "Trend": trend
-    }]).to_csv(COI_FILE, mode="a", header=not os.path.exists(COI_FILE), index=False)
+pd.DataFrame([{
+    "Time": now.strftime("%H:%M:%S"),
+    "BTC_Price": round(btc_price, 2),
+    "Call_COI": round(call_coi, 2),
+    "Put_COI": round(put_coi, 2),
+    "Trend": trend
+}]).to_csv(COI_FILE, mode="a", header=not os.path.exists(COI_FILE), index=False)
 
-    trades_df = pd.read_csv(TRADES_FILE)
-    for idx, row in trades_df[trades_df["Status"] == "OPEN"].iterrows():
-        sym = row["Symbol"]
-        match_t = delta_df[delta_df["symbol"] == sym]
-        curr_opt_price = float(match_t.iloc["mark_price"]) if not match_t.empty else row["Entry_Price"]
+trades_df = pd.read_csv(TRADES_FILE)
+for idx, row in trades_df[trades_df["Status"] == "OPEN"].iterrows():
+    sym = row["Symbol"]
+    match_t = delta_df[delta_df["symbol"] == sym]
+    curr_opt_price = float(match_t.iloc["mark_price"]) if not match_t.empty else row["Entry_Price"]
 
-        exit_reason = None
-        if curr_opt_price >= row["SL_Price"]:
-            exit_reason = "SL_HIT (+100 pts)"
-        elif curr_opt_price <= row["Target_Price"]:
-            exit_reason = "TARGET_HIT (70% Decay)"
-        elif now.hour == 1 and now.minute >= 0:
-            exit_reason = "TIME_EXIT (1:00 AM IST)"
+    exit_reason = None
+    if curr_opt_price >= row["SL_Price"]:
+        exit_reason = "SL_HIT (+100 pts)"
+    elif curr_opt_price <= row["Target_Price"]:
+        exit_reason = "TARGET_HIT (70% Decay)"
+    elif now.hour == 1 and now.minute >= 0:
+        exit_reason = "TIME_EXIT (1:00 AM IST)"
 
-        if exit_reason:
-            pnl = round(row["Entry_Price"] - curr_opt_price, 2)
-            trades_df.loc[idx, ["Exit_Time", "Exit_Price", "Exit_Reason", "PnL_Points", "Status"]] = [
-                now.strftime("%H:%M:%S"), curr_opt_price, exit_reason, pnl, "CLOSED"
-            ]
-            trades_df.to_csv(TRADES_FILE, index=False)
+    if exit_reason:
+        pnl = round(row["Entry_Price"] - curr_opt_price, 2)
+        trades_df.loc[idx, ["Exit_Time", "Exit_Price", "Exit_Reason", "PnL_Points", "Status"]] = [
+            now.strftime("%H:%M:%S"), curr_opt_price, exit_reason, pnl, "CLOSED"
+        ]
+        trades_df.to_csv(TRADES_FILE, index=False)
 
-    active_window = "6PM_to_7PM" if now.hour == 18 else ("9PM_to_10PM" if now.hour == 21 else None)
-    if active_window and trend in ["BULLISH", "BEARISH"]:
-        already_traded = not trades_df[(trades_df["Date"] == today_str) & (trades_df["Window"] == active_window)].empty
-        if not already_traded:
-            if trend == "BULLISH" and last_closed["low"] <= last_closed["ema16"] <= last_closed["high"]:
-                st.session_state.touch_high = last_closed["high"]
-                st.session_state.touch_dir = "BULLISH"
-            elif trend == "BEARISH" and last_closed["low"] <= last_closed["ema16"] <= last_closed["high"]:
-                st.session_state.touch_low = last_closed["low"]
-                st.session_state.touch_dir = "BEARISH"
+active_window = "6PM_to_7PM" if now.hour == 18 else ("9PM_to_10PM" if now.hour == 21 else None)
+if active_window and trend in ["BULLISH", "BEARISH"]:
+    already_traded = not trades_df[(trades_df["Date"] == today_str) & (trades_df["Window"] == active_window)].empty
+    if not already_traded:
+        if trend == "BULLISH" and last_closed["low"] <= last_closed["ema16"] <= last_closed["high"]:
+            st.session_state.touch_high = last_closed["high"]
+            st.session_state.touch_dir = "BULLISH"
+        elif trend == "BEARISH" and last_closed["low"] <= last_closed["ema16"] <= last_closed["high"]:
+            st.session_state.touch_low = last_closed["low"]
+            st.session_state.touch_dir = "BEARISH"
 
-            entry_triggered = False
-            if trend == "BULLISH" and st.session_state.touch_dir == "BULLISH" and st.session_state.touch_high and current_live["high"] > st.session_state.touch_high:
-                entry_triggered = True
-            elif trend == "BEARISH" and st.session_state.touch_dir == "BEARISH" and st.session_state.touch_low and current_live["low"] < st.session_state.touch_low:
-                entry_triggered = True
+        entry_triggered = False
+        if trend == "BULLISH" and st.session_state.touch_dir == "BULLISH" and st.session_state.touch_high and current_live["high"] > st.session_state.touch_high:
+            entry_triggered = True
+        elif trend == "BEARISH" and st.session_state.touch_dir == "BEARISH" and st.session_state.touch_low and current_live["low"] < st.session_state.touch_low:
+            entry_triggered = True
 
-            if entry_triggered:
-                place_paper_trade(active_window, trend, btc_price, delta_df)
-                st.session_state.touch_high = None
-                st.session_state.touch_low = None
+        if entry_triggered:
+            place_paper_trade(active_window, trend, btc_price, delta_df)
+            st.session_state.touch_high = None
+            st.session_state.touch_low = None
 
-    tab1, tab2 = st.tabs(["🤖 Algo & COI Indicator", "⛓️ Live Option Chain (Deribit + Delta)"])
+tab1, tab2 = st.tabs(["🤖 Algo & COI Indicator", "⛓️ Live Option Chain (Deribit + Delta)"])
 
-    with tab1:
-        st.caption(f"IST: {now.strftime('%H:%M:%S')} | Deribit Exp: {deribit_exp} | 5m 16 EMA: ${ema16_val:,.2f}")
+with tab1:
+    st.caption(f"IST: {now.strftime('%H:%M:%S')} | Deribit Exp: {deribit_exp} | 5m 16 EMA: ${ema16_val:,.2f}")
 
-        m1, m2 = st.columns(2)
-        m1.metric("BTC Spot Price", f"${btc_price:,.2f}")
-        m2.metric("30% COI Trend", trend)
+    m1, m2 = st.columns(2)
+    m1.metric("BTC Spot Price", f"${btc_price:,.2f}")
+    m2.metric("30% COI Trend", trend)
 
-        m3, m4 = st.columns(2)
-        m3.metric("Call COI (ATM ±1000)", f"{call_coi:,.2f} BTC")
-        m4.metric("Put COI (ATM ±1000)", f"{put_coi:,.2f} BTC")
+    m3, m4 = st.columns(2)
+    m3.metric("Call COI (ATM ±1000)", f"{call_coi:,.2f} BTC")
+    m4.metric("Put COI (ATM ±1000)", f"{put_coi:,.2f} BTC")
 
-        st.subheader("⚡ 1-Click Manual Trade (Spot ± 1000 Sell)")
-        b1, b2, b3 = st.columns(3)
-        if b1.button("🟢 Manual Sell PUT (Bullish)", use_container_width=True):
-            sym, pr = place_paper_trade("MANUAL_TRADE", "BULLISH", btc_price, delta_df)
-            st.success(f"Order Placed: {sym} @ ${pr}")
-        if b2.button("🔴 Manual Sell CALL (Bearish)", use_container_width=True):
-            sym, pr = place_paper_trade("MANUAL_TRADE", "BEARISH", btc_price, delta_df)
+    st.subheader("⚡ 1-Click Manual Trade (Spot ± 1000 Sell)")
+    b1, b2, b3 = st.columns(3)
+    if b1.button("🟢 Manual Sell PUT (Bullish)", use_container_width=True):
+        sym, pr = place_paper_trade("MANUAL_TRADE", "BULLISH", btc_price, delta_df)
+        st.success(f"Order Placed: {sym} @ ${pr}")
+    if b2.button("🔴 Manual Sell CALL (Bearish)", use_container_width=True):
+        sym, pr = place_paper_trade("MANUAL_TRADE", "BEARISH", btc_price, delta_df)
+        st.success(f"Order Placed: {sym} @ ${pr}")
+    if b3.button("🔄 Reset COI Baseline", use_container_width=True):
+        st.session_state.baseline_oi = {}
+        st.info("Baseline OI Reset!")
+
+    if os.path.exists(COI_FILE):
+        coi_hist = pd.read_csv(COI_FILE)
