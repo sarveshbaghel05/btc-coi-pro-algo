@@ -1,11 +1,12 @@
 import os
 import time
-import requests
-import pandas as pd
-import streamlit as st
+from io import StringIO
 from datetime import datetime, timedelta, timezone
+import pandas as pd
+import requests
+import streamlit as st
 
-st.set_page_config(page_title="BTC COI Algo, Option Chain & Backtest", layout="wide")
+st.set_page_config(page_title="BTC COI Algo, ATM Chain & Backtest", layout="wide")
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -29,6 +30,15 @@ def get_130pm_cycle_key(now_dt):
         return now_dt.strftime("%Y-%m-%d") + "_1330"
     prev_day = now_dt - timedelta(days=1)
     return prev_day.strftime("%Y-%m-%d") + "_1330"
+
+
+def safe_get_json(url, params=None, timeout=12):
+    try:
+        r = requests.get(url, params=params, timeout=timeout)
+        r.raise_for_status()
+        return r.json()
+    except Exception:
+        return {}
 
 
 if "baseline_oi" not in st.session_state:
@@ -59,34 +69,46 @@ def get_deribit_data(now_dt, cycle_key):
         st.session_state.baseline_oi = {}
         st.session_state.cycle_key = cycle_key
 
-    idx_url = DERIBIT_BASE + "get_index_price?index_name=btc_usd"
-    idx_res = requests.get(idx_url, timeout=10).json()
-    btc_price = float(idx_res["result"]["index_price"])
+    idx_res = safe_get_json(DERIBIT_BASE + "get_index_price", {"index_name": "btc_usd"})
+    btc_price = float((idx_res.get("result") or {}).get("index_price") or 0.0)
 
-    book_url = DERIBIT_BASE + "get_book_summary_by_currency?currency=BTC&kind=option"
-    book_res = requests.get(book_url, timeout=10).json()
+    book_res = safe_get_json(
+        DERIBIT_BASE + "get_book_summary_by_currency",
+        {"currency": "BTC", "kind": "option"},
+    )
+    items = book_res.get("result") or []
 
     rows = []
-    for item in book_res.get("result", []):
-        parts = item.get("instrument_name", "").split("-")
+    for item in items:
+        name = str(item.get("instrument_name") or "")
+        parts = name.split("-")
         if len(parts) == 4:
+            try:
+                strike_val = float(parts[2])
+            except ValueError:
+                continue
+            mark_raw = float(item.get("mark_price") or 0.0)
             rows.append(
                 {
-                    "instrument": item["instrument_name"],
+                    "instrument": name,
                     "expiry": parts[1],
-                    "strike": float(parts[2]),
+                    "strike": strike_val,
                     "type": parts[3],
-                    "oi": float(item.get("open_interest", 0) or 0),
-                    "mark_usd": round(float(item.get("mark_price", 0) or 0) * btc_price, 2),
-                    "iv": round(float(item.get("mark_iv", 0) or 0), 1),
+                    "oi": float(item.get("open_interest") or 0.0),
+                    "mark_usd": round(mark_raw * btc_price, 2) if btc_price > 0 else 0.0,
+                    "iv": round(float(item.get("mark_iv") or 0.0), 1),
                 }
             )
 
     df = pd.DataFrame(rows)
-    if df.empty:
+    if df.empty or btc_price <= 0:
         return btc_price, "NEUTRAL", 0.0, 0.0, "N/A", df
 
-    expiries = sorted(df["expiry"].unique(), key=lambda x: datetime.strptime(x, "%d%b%y"))
+    try:
+        expiries = sorted(df["expiry"].unique(), key=lambda x: datetime.strptime(x, "%d%b%y"))
+    except Exception:
+        expiries = sorted(df["expiry"].unique())
+
     after_130 = (now_dt.hour == 13 and now_dt.minute >= 30) or now_dt.hour > 13
     target_exp = expiries[1] if after_130 and len(expiries) > 1 else expiries[0]
     df_exp = df[df["expiry"] == target_exp].copy()
@@ -110,41 +132,71 @@ def get_deribit_data(now_dt, cycle_key):
     return btc_price, trend, call_coi, put_coi, target_exp, df_exp
 
 
-def get_delta_candles():
-    end_ts = int(time.time())
-    start_ts = end_ts - (60 * 5 * 80)
-    url = DELTA_BASE + f"history/candles?resolution=5m&symbol=BTCUSD&start={start_ts}&end={end_ts}"
-    res = requests.get(url, timeout=10).json()
-    raw = res.get("result", [])
+def fetch_delta_candles_range(start_ts, end_ts, resolution="5m", symbol="BTCUSD"):
+    res = safe_get_json(
+        DELTA_BASE + "history/candles",
+        {
+            "resolution": resolution,
+            "symbol": symbol,
+            "start": int(start_ts),
+            "end": int(end_ts),
+        },
+    )
+    raw = res.get("result") or []
     if not raw:
         return pd.DataFrame()
     candles = pd.DataFrame(raw).sort_values("time").reset_index(drop=True)
-    candles["close"] = pd.to_numeric(candles["close"], errors="coerce")
+    for col in ["open", "high", "low", "close", "volume"]:
+        if col in candles.columns:
+            candles[col] = pd.to_numeric(candles[col], errors="coerce")
     candles["ema16"] = candles["close"].ewm(span=16, adjust=False).mean()
     return candles
 
 
 def get_delta_tickers():
-    res = requests.get(DELTA_BASE + "tickers", timeout=10).json()
-    tickers = res.get("result", [])
+    res = safe_get_json(DELTA_BASE + "tickers")
+    tickers = res.get("result") or []
     opt_rows = []
     for t in tickers:
-        sym = t.get("symbol", "")
+        sym = str(t.get("symbol") or "")
         if sym.startswith("C-BTC-") or sym.startswith("P-BTC-"):
             parts = sym.split("-")
             if len(parts) == 4:
+                try:
+                    strike_val = float(parts[2])
+                except ValueError:
+                    continue
                 opt_rows.append(
                     {
                         "symbol": sym,
                         "type": parts[0],
-                        "strike": float(parts[2]),
+                        "strike": strike_val,
                         "expiry": parts[3],
-                        "mark_price": round(float(t.get("mark_price", 0) or 0), 2),
-                        "oi": float(t.get("oi", 0) or 0),
-                        "volume": float(t.get("volume", 0) or 0),
+                        "mark_price": round(float(t.get("mark_price") or 0.0), 2),
+                        "oi": float(t.get("oi") or 0.0),
+                        "volume": float(t.get("volume") or 0.0),
                     }
                 )
     return pd.DataFrame(opt_rows)
+
+
+def find_atm_strike(strikes_series, spot_price):
+    if spot_price <= 0 or strikes_series is None or len(strikes_series) == 0:
+        return 0.0
+    s_list = sorted(set(float(x) for x in strikes_series if pd.notna(x)))
+    if not s_list:
+        return 0.0
+    return min(s_list, key=lambda x: abs(x - spot_price))
+
+
+def build_center_strike_chain(calls_df, puts_df, spot_price, center_col="Strike"):
+    merged = pd.merge(calls_df, puts_df, on="strike", how="outer").sort_values("strike").reset_index(drop=True)
+    atm_val = find_atm_strike(merged["strike"], spot_price)
+    merged["ATM"] = merged["strike"].apply(lambda x: "ATM" if x == atm_val and atm_val > 0 else "")
+    merged = merged.rename(columns={"strike": center_col})
+    call_cols = [c for c in calls_df.columns if c != "strike"]
+    put_cols = [p for p in puts_df.columns if p != "strike"]
+    return merged[call_cols + ["ATM", center_col] + put_cols], atm_val
 
 
 def place_manual_trade(side, btc_price, delta_df, now_dt):
@@ -190,52 +242,55 @@ def place_manual_trade(side, btc_price, delta_df, now_dt):
     return sym, entry_price
 
 
-def build_center_strike_chain(calls_df, puts_df, center_col="Strike"):
-    merged = pd.merge(calls_df, puts_df, on="strike", how="outer").sort_values("strike")
-    merged = merged.rename(columns={"strike": center_col})
-    call_cols = [c for c in calls_df.columns if c != "strike"]
-    put_cols = [p for p in puts_df.columns if p != "strike"]
-    return merged[call_cols + [center_col] + put_cols]
-
-
-def list_saved_candle_dates():
-    dates = set()
-    for fname in os.listdir("."):
-        if fname.startswith("daily_candles_") and fname.endswith(".csv"):
-            dates.add(fname.replace("daily_candles_", "").replace(".csv", ""))
+def load_saved_coi_history():
+    frames = []
+    if os.path.exists(COI_FILE):
+        try:
+            frames.append(pd.read_csv(COI_FILE))
+        except Exception:
+            pass
     if GITHUB_REPO:
         try:
             url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/data"
-            res = requests.get(url, params={"ref": GITHUB_BRANCH}, timeout=10)
-            if res.status_code == 200:
-                for item in res.json():
-                    name = item.get("name", "")
-                    if name.startswith("daily_candles_") and name.endswith(".csv"):
-                        dates.add(name.replace("daily_candles_", "").replace(".csv", ""))
+            res = safe_get_json(url, {"ref": GITHUB_BRANCH})
+            if isinstance(res, list):
+                for item in res:
+                    name = str(item.get("name") or "")
+                    if name.startswith("daily_oi_") and name.endswith(".csv"):
+                        raw_url = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{GITHUB_BRANCH}/data/{name}"
+                        r = requests.get(raw_url, timeout=10)
+                        if r.status_code == 200:
+                            d_df = pd.read_csv(StringIO(r.text))
+                            if "strike" in d_df.columns and "coi" in d_df.columns and "type" in d_df.columns:
+                                frames.append(d_df)
         except Exception:
             pass
-    return sorted(list(dates), reverse=True)
+    return frames
 
 
-def load_saved_candles(date_str):
-    local_file = f"daily_candles_{date_str}.csv"
-    if os.path.exists(local_file):
-        return pd.read_csv(local_file)
-    if GITHUB_REPO:
-        raw_url = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{GITHUB_BRANCH}/data/daily_candles_{date_str}.csv"
-        res = requests.get(raw_url, timeout=10)
-        if res.status_code == 200:
-            from io import StringIO
+def get_coi_trend_for_timestamp(dt_ist, coi_df, fallback_trend):
+    if coi_df is None or coi_df.empty or "Time" not in coi_df.columns or "Trend" not in coi_df.columns:
+        return fallback_trend
+    temp = coi_df.copy()
+    temp["dt"] = pd.to_datetime(temp["Time"], errors="coerce")
+    temp = temp.dropna(subset=["dt"])
+    if temp.empty:
+        return fallback_trend
+    target_naive = dt_ist.replace(tzinfo=None)
+    temp["diff_sec"] = (temp["dt"] - target_naive).abs().dt.total_seconds()
+    nearest = temp.sort_values("diff_sec").iloc[0]
+    if float(nearest["diff_sec"]) <= 3600:
+        t_val = str(nearest["Trend"]).strip()
+        if t_val in ["BULLISH", "BEARISH", "NEUTRAL"]:
+            return t_val
+    return fallback_trend
 
-            return pd.read_csv(StringIO(res.text))
-    return pd.DataFrame()
 
-
-def run_backtest_on_candles(bt_df, trend_choice, sl_pts, decay_pct):
-    if bt_df.empty or len(bt_df) < 18:
+def run_backtest(bt_candles, coi_df, use_saved_coi, manual_trend, sl_pts, decay_pct):
+    if bt_candles.empty or len(bt_candles) < 18:
         return pd.DataFrame()
 
-    df = bt_df.copy().sort_values("time").reset_index(drop=True)
+    df = bt_candles.copy().sort_values("time").reset_index(drop=True)
     for col in ["open", "high", "low", "close"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
     df["ema16"] = df["close"].ewm(span=16, adjust=False).mean()
@@ -251,11 +306,22 @@ def run_backtest_on_candles(bt_df, trend_choice, sl_pts, decay_pct):
         prev = df.iloc[i - 1]
         dt_ist = datetime.fromtimestamp(int(row["time"]), tz=IST)
 
+        active_trend = (
+            get_coi_trend_for_timestamp(dt_ist, coi_df, manual_trend) if use_saved_coi else manual_trend
+        )
+
         if open_pos is not None:
             curr_spot = float(row["close"])
-            # Approximate OTM option premium movement for backtest simulation
-            move_points = abs(curr_spot - open_pos["entry_spot"]) * 0.25
-            opt_now = round(max(1.0, open_pos["entry_opt"] + (move_points if curr_spot != open_pos["entry_spot"] else 0.0) - (open_pos["entry_opt"] * 0.02 * (i - open_pos["entry_i"]))), 2)
+            move_pts = abs(curr_spot - open_pos["entry_spot"]) * 0.25
+            opt_now = round(
+                max(
+                    1.0,
+                    open_pos["entry_opt"]
+                    + move_pts
+                    - (open_pos["entry_opt"] * 0.02 * (i - open_pos["entry_i"])),
+                ),
+                2,
+            )
             reason = None
             if opt_now >= open_pos["sl_opt"]:
                 reason = f"SL_HIT (+{sl_pts} pts)"
@@ -270,6 +336,7 @@ def run_backtest_on_candles(bt_df, trend_choice, sl_pts, decay_pct):
                     {
                         "Entry_Time": open_pos["entry_time"],
                         "Exit_Time": dt_ist.strftime("%Y-%m-%d %H:%M"),
+                        "COI_Trend": open_pos["trend"],
                         "Side": open_pos["side"],
                         "Entry_Opt($)": open_pos["entry_opt"],
                         "Exit_Opt($)": opt_now,
@@ -280,21 +347,22 @@ def run_backtest_on_candles(bt_df, trend_choice, sl_pts, decay_pct):
                 open_pos = None
             continue
 
-        if prev["low"] <= prev["ema16"] <= prev["high"]:
+        if active_trend in ["BULLISH", "BEARISH"] and (prev["low"] <= prev["ema16"] <= prev["high"]):
             touch_idx = i - 1
             touch_high = float(prev["high"])
             touch_low = float(prev["low"])
 
-        if open_pos is None and touch_idx is not None:
-            candles_gap = i - touch_idx
-            if candles_gap > 5:
+        if open_pos is None and touch_idx is not None and active_trend in ["BULLISH", "BEARISH"]:
+            gap = i - touch_idx
+            if gap > 5:
                 touch_idx = None
-            elif 1 <= candles_gap <= 5:
-                if trend_choice == "BULLISH" and touch_high is not None and float(row["high"]) > touch_high:
+            elif 1 <= gap <= 5:
+                if active_trend == "BULLISH" and touch_high is not None and float(row["high"]) > touch_high:
                     entry_opt = 150.0
                     open_pos = {
                         "entry_i": i,
                         "entry_time": dt_ist.strftime("%Y-%m-%d %H:%M"),
+                        "trend": active_trend,
                         "side": "BULLISH (PE Sell)",
                         "entry_spot": float(row["close"]),
                         "entry_opt": entry_opt,
@@ -302,11 +370,12 @@ def run_backtest_on_candles(bt_df, trend_choice, sl_pts, decay_pct):
                         "tgt_opt": round(entry_opt * (1.0 - decay_pct / 100.0), 2),
                     }
                     touch_idx = None
-                elif trend_choice == "BEARISH" and touch_low is not None and float(row["low"]) < touch_low:
+                elif active_trend == "BEARISH" and touch_low is not None and float(row["low"]) < touch_low:
                     entry_opt = 150.0
                     open_pos = {
                         "entry_i": i,
                         "entry_time": dt_ist.strftime("%Y-%m-%d %H:%M"),
+                        "trend": active_trend,
                         "side": "BEARISH (CE Sell)",
                         "entry_spot": float(row["close"]),
                         "entry_opt": entry_opt,
@@ -318,21 +387,44 @@ def run_backtest_on_candles(bt_df, trend_choice, sl_pts, decay_pct):
     return pd.DataFrame(trades)
 
 
-st.title("BTC Algo + Center-Strike Option Chain + Backtest")
+st.title("BTC COI Algo + ATM Option Chain + Backtest")
+
+top_c1, top_c2 = st.columns([1, 2])
+with top_c1:
+    if st.button("Refresh Live Data Now", use_container_width=True):
+        st.rerun()
+with top_c2:
+    auto_refresh = st.checkbox("Auto-refresh every 30s", value=False)
 
 now_dt = get_ist_now()
 cycle_key = get_130pm_cycle_key(now_dt)
 btc_price, trend, call_coi, put_coi, deribit_exp, deribit_df = get_deribit_data(now_dt, cycle_key)
-candles = get_delta_candles()
+
+now_ts = int(time.time())
+candles = fetch_delta_candles_range(now_ts - (60 * 5 * 80), now_ts, resolution="5m", symbol="BTCUSD")
 delta_df = get_delta_tickers()
 
-ema16_val = round(float(candles.iloc[-1]["ema16"]), 2) if len(candles) >= 1 else 0.0
+ema16_val = round(float(candles.iloc[-1]["ema16"]), 2) if not candles.empty and "ema16" in candles.columns else 0.0
+
+if btc_price > 0:
+    pd.DataFrame(
+        [
+            {
+                "Time": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                "Cycle": cycle_key,
+                "BTC_Price": round(btc_price, 2),
+                "Call_COI": round(call_coi, 2),
+                "Put_COI": round(put_coi, 2),
+                "Trend": trend,
+            }
+        ]
+    ).to_csv(COI_FILE, mode="a", header=not os.path.exists(COI_FILE), index=False)
 
 tab1, tab2, tab3 = st.tabs(
     [
         "Algo & COI Indicator",
-        "Option Chain (CALL | STRIKE | PUT)",
-        "Backtest (Saved Data)",
+        "Option Chain (CALL | ATM STRIKE | PUT)",
+        "Backtest (Delta + COI Data)",
     ]
 )
 
@@ -342,7 +434,7 @@ with tab1:
     )
 
     m1, m2 = st.columns(2)
-    m1.metric("BTC Spot Price", f"${btc_price:,.2f}")
+    m1.metric("BTC Spot Price", f"${btc_price:,.2f}" if btc_price > 0 else "Loading...")
     m2.metric("30% COI Trend", trend)
 
     m3, m4 = st.columns(2)
@@ -363,8 +455,9 @@ with tab1:
 
     if os.path.exists(COI_FILE):
         coi_hist = pd.read_csv(COI_FILE)
-        st.subheader("24h Change in Open Interest (From 1:30 PM IST)")
-        st.line_chart(coi_hist.tail(200).set_index("Time")[["Call_COI", "Put_COI"]])
+        if not coi_hist.empty and {"Call_COI", "Put_COI"}.issubset(coi_hist.columns):
+            st.subheader("24h Change in Open Interest (From 1:30 PM IST)")
+            st.line_chart(coi_hist.tail(200).set_index("Time")[["Call_COI", "Put_COI"]])
 
     st.subheader("Trades & PnL Log")
     trades_df = pd.read_csv(TRADES_FILE)
@@ -373,23 +466,26 @@ with tab1:
     st.dataframe(trades_df.iloc[::-1], use_container_width=True)
 
 with tab2:
-    st.subheader(f"Deribit Option Chain — CALL (Left) | STRIKE (Center) | PUT (Right) [Exp: {deribit_exp}]")
-    if not deribit_df.empty:
+    st.subheader(f"Deribit Option Chain — CALL (Left) | ATM STRIKE (Center) | PUT (Right) [Exp: {deribit_exp}]")
+    if not deribit_df.empty and btc_price > 0:
         d_calls = deribit_df[deribit_df["type"] == "C"][["strike", "oi", "coi", "iv", "mark_usd"]].rename(
             columns={"oi": "CE_OI", "coi": "CE_COI", "iv": "CE_IV", "mark_usd": "CE_Price($)"}
         )
         d_puts = deribit_df[deribit_df["type"] == "P"][["strike", "mark_usd", "iv", "coi", "oi"]].rename(
             columns={"mark_usd": "PE_Price($)", "iv": "PE_IV", "coi": "PE_COI", "oi": "PE_OI"}
         )
-        d_chain = build_center_strike_chain(d_calls, d_puts, center_col="Strike")
+        d_chain, d_atm = build_center_strike_chain(d_calls, d_puts, btc_price, center_col="Strike")
+        st.metric("Deribit ATM Strike", f"${d_atm:,.0f}")
         show_all_d = st.checkbox("Deribit ki sabhi strikes dikhayein (Uncheck = ATM +- 3000)", value=False)
         if not show_all_d:
             d_chain = d_chain[(d_chain["Strike"] >= btc_price - 3000) & (d_chain["Strike"] <= btc_price + 3000)]
         st.dataframe(d_chain, use_container_width=True, hide_index=True)
+    else:
+        st.warning("Deribit option chain abhi load ho rahi hai; Refresh Live Data Now dabayein.")
 
     st.markdown("---")
-    st.subheader("Delta Exchange India Option Chain — CALL (Left) | STRIKE (Center) | PUT (Right)")
-    if not delta_df.empty:
+    st.subheader("Delta Exchange India Option Chain — CALL (Left) | ATM STRIKE (Center) | PUT (Right)")
+    if not delta_df.empty and btc_price > 0:
         sel_exp = st.selectbox("Delta Expiry Chunein:", sorted(delta_df["expiry"].unique()), index=0)
         d_sub = delta_df[delta_df["expiry"] == sel_exp]
         del_c = d_sub[d_sub["type"] == "C"][["strike", "oi", "volume", "mark_price"]].rename(
@@ -398,35 +494,51 @@ with tab2:
         del_p = d_sub[d_sub["type"] == "P"][["strike", "mark_price", "volume", "oi"]].rename(
             columns={"mark_price": "PE_Price($)", "volume": "PE_Vol", "oi": "PE_OI"}
         )
-        del_chain = build_center_strike_chain(del_c, del_p, center_col="Strike")
+        del_chain, del_atm = build_center_strike_chain(del_c, del_p, btc_price, center_col="Strike")
+        st.metric("Delta ATM Strike", f"${del_atm:,.0f}")
         del_chain = del_chain[(del_chain["Strike"] >= btc_price - 3000) & (del_chain["Strike"] <= btc_price + 3000)]
         st.dataframe(del_chain, use_container_width=True, hide_index=True)
+    else:
+        st.warning("Delta Exchange option chain abhi load ho rahi hai.")
 
 with tab3:
-    st.subheader("Backtest on Saved Daily Data (16 EMA + 1-5 Candle Breakout)")
-    saved_dates = list_saved_candle_dates()
-    col_b1, col_b2, col_b3 = st.columns(3)
-    with col_b1:
-        bt_trend = st.selectbox("Trend Direction for Backtest:", ["BULLISH", "BEARISH"], index=0)
-    with col_b2:
+    st.subheader("Historical Backtest (Delta Exchange Candles + Change in OI Data)")
+    b_col1, b_col2 = st.columns(2)
+    with b_col1:
+        days_back = st.slider("Kitne din ka Delta historical data lein?", min_value=1, max_value=15, value=3)
+    with b_col2:
+        use_coi_hist = st.checkbox("Saved Change in OI (COI) data se trend match karein", value=True)
+
+    p_col1, p_col2, p_col3 = st.columns(3)
+    with p_col1:
+        fallback_trend = st.selectbox("Fallback / Manual COI Trend:", ["BULLISH", "BEARISH"], index=0)
+    with p_col2:
         sl_pts = st.number_input("Stop-Loss Points:", min_value=10.0, max_value=1000.0, value=100.0, step=10.0)
-    with col_b3:
+    with p_col3:
         decay_pct = st.number_input("Target Decay (%):", min_value=10.0, max_value=100.0, value=70.0, step=5.0)
 
-    if saved_dates:
-        sel_date = st.selectbox("Saved Date Chunein:", saved_dates, index=0)
-        bt_candles = load_saved_candles(sel_date)
-    else:
-        st.info("Abhi saved daily candle file nahi mili hai; live 5m candles par test run kiya ja sakta hai.")
-        bt_candles = candles
+    coi_frames = load_saved_coi_history()
+    coi_combined = pd.concat(coi_frames, ignore_index=True) if coi_frames else pd.DataFrame()
+    if not coi_combined.empty and "Trend" not in coi_combined.columns and {"type", "coi"}.issubset(coi_combined.columns):
+        c_sum = coi_combined[coi_combined["type"] == "C"]["coi"].sum()
+        p_sum = coi_combined[coi_combined["type"] == "P"]["coi"].sum()
+        derived_trend = "BULLISH" if p_sum > c_sum else ("BEARISH" if c_sum > p_sum else "NEUTRAL")
+        coi_combined["Trend"] = derived_trend
 
-    if st.button("Run Backtest Now", use_container_width=True):
-        res_df = run_backtest_on_candles(bt_candles, bt_trend, sl_pts, decay_pct)
-        if res_df.empty:
-            st.warning("Is data par koi 16 EMA (1-5 candle breakout) trade trigger nahi hua.")
+    if st.button("Fetch Historical Data & Run Backtest", use_container_width=True):
+        end_hist_ts = int(time.time())
+        start_hist_ts = end_hist_ts - int(days_back * 86400)
+        hist_candles = fetch_delta_candles_range(start_hist_ts, end_hist_ts, resolution="5m", symbol="BTCUSD")
+        if hist_candles.empty:
+            st.error("Delta Exchange historical candle data nahi mil saka.")
         else:
-            st.metric("Backtest Total PnL (Points)", f"{res_df['PnL_Pts'].sum():,.2f} pts")
-            st.dataframe(res_df, use_container_width=True, hide_index=True)
+            bt_res = run_backtest(hist_candles, coi_combined, use_coi_hist, fallback_trend, sl_pts, decay_pct)
+            if bt_res.empty:
+                st.warning("Chune gaye historical data par 16 EMA (1-5 candle breakout) koi trade nahi mila.")
+            else:
+                st.metric("Historical Backtest Net PnL (Points)", f"{bt_res['PnL_Pts'].sum():,.2f} pts")
+                st.dataframe(bt_res, use_container_width=True, hide_index=True)
 
-time.sleep(20)
-st.rerun()
+if auto_refresh:
+    time.sleep(30)
+    st.rerun()
