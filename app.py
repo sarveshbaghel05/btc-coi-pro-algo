@@ -48,13 +48,14 @@ def load_saved_baseline():
                     return data
         except Exception:
             pass
-    return {"cycle_key": None, "saved_at": None, "oi_map": {}}
+    return {"cycle_key": None, "saved_at": None, "source": "None", "oi_map": {}}
 
 
-def save_baseline_to_disk(cycle_key, oi_map, now_dt):
+def save_baseline_to_disk(cycle_key, oi_map, now_dt, source="Fresh Snapshot"):
     payload = {
         "cycle_key": cycle_key,
         "saved_at": now_dt.strftime("%Y-%m-%d %H:%M:%S IST"),
+        "source": source,
         "oi_map": {str(k): float(v) for k, v in oi_map.items()},
     }
     try:
@@ -63,6 +64,22 @@ def save_baseline_to_disk(cycle_key, oi_map, now_dt):
     except Exception:
         pass
     return payload
+
+
+def load_earliest_cycle_oi_from_github(cycle_key):
+    if not GITHUB_REPO:
+        return None
+    cycle_date = cycle_key.split("_")[0]
+    try:
+        raw_url = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{GITHUB_BRANCH}/data/daily_oi_{cycle_date}.csv"
+        r = requests.get(raw_url, headers=HEADERS, timeout=10)
+        if r.status_code == 200:
+            d_df = pd.read_csv(StringIO(r.text), on_bad_lines="skip")
+            if {"instrument", "oi"}.issubset(d_df.columns) and not d_df.empty:
+                return dict(zip(d_df["instrument"].astype(str), pd.to_numeric(d_df["oi"], errors="coerce").fillna(0.0)))
+    except Exception:
+        pass
+    return None
 
 
 def safe_get_json(url, params=None, timeout=12):
@@ -145,7 +162,7 @@ def get_deribit_data(now_dt, cycle_key, force_reset=False):
 
     df = pd.DataFrame(rows)
     if df.empty or btc_price <= 0:
-        return btc_price, "NEUTRAL", 0.0, 0.0, "N/A", df, saved.get("saved_at") or "Not Set"
+        return btc_price, "NEUTRAL", 0.0, 0.0, "N/A", df, saved.get("saved_at") or "Not Set", saved.get("source") or "None"
 
     try:
         expiries = sorted(df["expiry"].unique(), key=lambda x: datetime.strptime(x, "%d%b%y"))
@@ -164,8 +181,12 @@ def get_deribit_data(now_dt, cycle_key, force_reset=False):
     )
 
     if need_new_baseline:
-        oi_map = dict(zip(df_exp["instrument"], df_exp["oi"]))
-        saved = save_baseline_to_disk(cycle_key, oi_map, now_dt)
+        gh_map = None if force_reset else load_earliest_cycle_oi_from_github(cycle_key)
+        if gh_map:
+            saved = save_baseline_to_disk(cycle_key, gh_map, now_dt, source="GitHub Daily OI")
+        else:
+            oi_map = dict(zip(df_exp["instrument"], df_exp["oi"]))
+            saved = save_baseline_to_disk(cycle_key, oi_map, now_dt, source="Live Snapshot")
 
     oi_lookup = saved.get("oi_map") or {}
     df_exp["prev_oi"] = df_exp["instrument"].map(oi_lookup).fillna(df_exp["oi"])
@@ -181,7 +202,16 @@ def get_deribit_data(now_dt, cycle_key, force_reset=False):
     elif put_coi > 0 and ((call_coi <= 0 and put_coi > 5) or (call_coi > 0 and ((put_coi - call_coi) / call_coi) * 100 >= 30)):
         trend = "BULLISH"
 
-    return btc_price, trend, call_coi, put_coi, target_exp, df_exp, saved.get("saved_at") or "Active"
+    return (
+        btc_price,
+        trend,
+        call_coi,
+        put_coi,
+        target_exp,
+        df_exp,
+        saved.get("saved_at") or "Active",
+        saved.get("source") or "Live Snapshot",
+    )
 
 
 def fetch_delta_candles_range(start_ts, end_ts, resolution="5m", symbol="BTCUSD"):
@@ -451,7 +481,7 @@ with top_c3:
 
 now_dt = get_ist_now()
 cycle_key = get_130pm_cycle_key(now_dt)
-btc_price, trend, call_coi, put_coi, deribit_exp, deribit_df, base_saved_at = get_deribit_data(
+btc_price, trend, call_coi, put_coi, deribit_exp, deribit_df, base_saved_at, base_source = get_deribit_data(
     now_dt, cycle_key, force_reset=force_base_reset
 )
 
@@ -485,7 +515,7 @@ tab1, tab2, tab3 = st.tabs(
 
 with tab1:
     st.caption(
-        f"IST: {now_dt.strftime('%H:%M:%S')} | 24h COI Cycle (1:30 PM Reset): {cycle_key} (Baseline: {base_saved_at}) | Deribit Exp: {deribit_exp} | 5m 16 EMA: ${ema16_val:,.2f}"
+        f"IST: {now_dt.strftime('%H:%M:%S')} | 24h COI Cycle (1:30 PM Reset): {cycle_key} | Baseline Locked: {base_saved_at} ({base_source}) | Deribit Exp: {deribit_exp} | 5m 16 EMA: ${ema16_val:,.2f}"
     )
 
     m1, m2 = st.columns(2)
